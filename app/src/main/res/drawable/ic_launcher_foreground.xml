@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Waveform bars on white, purple accent -->
+    <path android:fillColor="#C4B5FD"
+        android:pathData="M22,44 h6 v20 h-6 z" />
+    <path android:fillColor="#A78BFA"
+        android:pathData="M33,36 h6 v36 h-6 z" />
+    <path android:fillColor="#7C3AED"
+        android:pathData="M44,26 h6 v56 h-6 z" />
+    <path android:fillColor="#7C3AED"
+        android:pathData="M55,32 h6 v44 h-6 z" />
+    <path android:fillColor="#A78BFA"
+        android:pathData="M66,40 h6 v28 h-6 z" />
+    <path android:fillColor="#C4B5FD"
+        android:pathData="M77,47 h6 v14 h-6 z" />
+</vector>
