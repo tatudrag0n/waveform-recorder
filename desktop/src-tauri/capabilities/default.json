@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window: core defaults, native open/save dialogs, file read/write limited to paths the user picked in a dialog, and websocket connect/send for the MCP relay. No static fs scope is granted on purpose: the dialog plugin adds each user-selected path to the fs scope at runtime, so the webview cannot reach arbitrary files. The websocket plugin has no URL scope, so the relay destination is fixed in frontend code and only used after the user enables it. Do not add fs:default or an fs:scope allow-list without a matching review (see desktop/README.md).",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "fs:allow-read-file",
+    "fs:allow-write-file",
+    "fs:allow-read-text-file",
+    "fs:allow-write-text-file",
+    "fs:allow-exists",
+    "fs:allow-stat",
+    "websocket:allow-connect",
+    "websocket:allow-send"
+  ]
+}

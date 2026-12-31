@@ -1,0 +1,27 @@
+[package]
+name = "utaite-wr25"
+version = "0.1.0"
+description = "utAIte WR-25 desktop (Windows) - singing recorder/editor/mixer"
+authors = ["MCT"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix keeps the library crate name from colliding with the
+# binary crate name on Windows (see the Tauri 2 project template).
+name = "utaite_wr25_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+# MCP relay client: the browser WebSocket API cannot send the Authorization
+# header the relay requires, so the frontend uses this plugin's Rust client.
+tauri-plugin-websocket = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,142 @@
+# utAIte WR-25 desktop (Windows) build.
+#
+# Builds the Tauri app in desktop/ on a standard windows-latest runner and
+# produces two artifacts: the NSIS installer (.exe) and the portable
+# single-binary exe. Pushing a `desktop-v*` tag additionally attaches both
+# to a GitHub Release; workflow_dispatch only produces run artifacts.
+#
+# Cost: standard GitHub-hosted runners only, no paid/larger runners and no
+# paid services. Public repositories run standard runners for free; private
+# repositories consume the account's included free minutes (Windows minutes
+# count at a higher multiplier), so check Actions usage before running this
+# repeatedly on a private repo to stay inside the free quota.
+name: Desktop (Windows)
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+
+# Least privilege by default; only the release job may write.
+permissions:
+  contents: read
+
+# Never cancel a tag build halfway; queue runs for the same ref instead.
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Windows exe (NSIS + portable)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node (LTS)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "lts/*"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+
+      # Official Tauri action. No tagName/release inputs: this step only
+      # builds (beforeBuildCommand runs `npm run build` in desktop/).
+      - name: Build Tauri app (NSIS bundle)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          args: --bundles nsis
+
+      - name: Stage installer and portable exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force dist-artifacts | Out-Null
+
+          $installer = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe |
+            Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer not found under desktop/src-tauri/target/release/bundle/nsis/"
+          }
+          Copy-Item $installer.FullName "dist-artifacts/utaite-wr25_${version}_x64-setup.exe"
+
+          # Portable single binary. The name comes from mainBinaryName in
+          # tauri.conf.json; WebView2 runtime is still required on the PC.
+          $portable = "desktop/src-tauri/target/release/utaite-wr25.exe"
+          if (-not (Test-Path $portable)) {
+            Get-ChildItem desktop/src-tauri/target/release/*.exe | Format-Table Name
+            throw "Portable exe not found: $portable"
+          }
+          Copy-Item $portable "dist-artifacts/utaite-wr25_${version}_x64-portable.exe"
+
+          Get-ChildItem dist-artifacts | Format-Table Name, Length
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: utaite-wr25-windows-x64
+          path: dist-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Attach exe files to GitHub Release
+    # Only for desktop-v* tag pushes; manual runs stop at artifacts.
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: utaite-wr25-windows-x64
+          path: dist-artifacts
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ls -la dist-artifacts
+          notes="utAIte WR-25 desktop (Windows) ${tag}
+
+          - utaite-wr25_*_x64-setup.exe: NSIS installer (per-user install, no admin rights needed)
+          - utaite-wr25_*_x64-portable.exe: portable single binary (no install)
+
+          Both need the Microsoft Edge WebView2 runtime (preinstalled on current Windows 10/11).
+          The binaries are not code-signed yet, so Windows SmartScreen may warn on first run."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist-artifacts/* --clobber
+          else
+            gh release create "$tag" dist-artifacts/* \
+              --title "utAIte WR-25 desktop $tag" \
+              --notes "$notes"
+          fi

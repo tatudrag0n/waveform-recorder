@@ -1,0 +1,733 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { buildAutoMixProject } from "./audio/autoMix";
+import { planProfileMastering, planReferenceMastering } from "./audio/mastering";
+import { buildGraph, ensureAnalysis, renderMix } from "./app/engine";
+import { isTauri, pickFile, saveBytes } from "./app/files";
+import { generateHarmonyLanes } from "./app/harmonyGen";
+import {
+  clipFromChannels, fmtTime, laneClip, MAX_TRACKS, newLane, newProject,
+  projectDuration, ROLE_COLORS, snapshotProject, spliceRange, uid,
+  type AppProject, type Lane,
+} from "./app/model";
+import { countIn, levelDb, startCapture, tunerReading, type RecSession } from "./app/recorder";
+import { applyTheme, initialTheme, type ThemeDef } from "./app/themes";
+import { renderVideo } from "./app/video";
+import { LcdWave } from "./components/LcdWave";
+import { LaneRow } from "./components/LaneRow";
+import { ExportPanel, ProjectPanel, SettingsPanel, TrackPanel } from "./components/panels";
+import { PitchEditor } from "./components/PitchEditor";
+import { Key } from "./components/ui";
+import { blobsToMidiNotes, encodeMidiFile } from "./dsp/midiExport";
+import { encodeMp3 } from "./dsp/mp3Export";
+import { NOTE_NAMES } from "./dsp/musicTheory";
+import { guessTrackRole } from "./dsp/trackRole";
+import { encodeWav } from "./dsp/wavExport";
+import { createDemoStems } from "./dsp/demoAudio";
+import { exportHandoffZip, parseHandoffZip, studioProjectFromHandoff, writeZip } from "./handoff/handoffFormat";
+import {
+  loadCredentials, regenerateCredentials, relayEnabled, RelayClient, setRelayEnabled,
+  type RelayCredentials, type RelayStatus,
+} from "./mcp/relay";
+import type { McpHost } from "./mcp/tools";
+import {
+  AUTOSAVE_ID, deleteProject, listProjects, loadProject, saveProject,
+} from "./storage/projects";
+
+type PanelTab = "track" | "export" | "project" | "settings";
+
+export default function App() {
+  const [project, setProject] = useState<AppProject>(() => newProject());
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [panel, setPanel] = useState<PanelTab>("track");
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [pitchLaneId, setPitchLaneId] = useState<string | null>(null);
+  const [playhead, setPlayhead] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [countBeat, setCountBeat] = useState(0);
+  const [countInBeats, setCountInBeats] = useState(4);
+  const [loopRec, setLoopRec] = useState(false);
+  const [selection, setSelection] = useState<{ start: number; end: number } | null>(null);
+  const [status, setStatus] = useState("準備完了");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [help, setHelp] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [theme, setTheme] = useState<ThemeDef>(() => initialTheme());
+  const [creds, setCreds] = useState<RelayCredentials>(() => loadCredentials());
+  const [relayOn, setRelayOn] = useState(() => relayEnabled());
+  const [relayStatus, setRelayStatus] = useState<RelayStatus>({ state: "off" });
+  const [saved, setSaved] = useState<{ id: string; name: string; updatedAt: number }[]>([]);
+  const [meter, setMeter] = useState<{ db: number; note: string }>({ db: -60, note: "" });
+
+  const projectRef = useRef(project); projectRef.current = project;
+  const undoRef = useRef<AppProject[]>([]);
+  const redoRef = useRef<AppProject[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const playerRef = useRef<{ stop: () => void; startCtx: number; fromSec: number } | null>(null);
+  const recRef = useRef<{ session: RecSession; laneId: string; startSec: number; punch: { start: number; end: number } | null } | null>(null);
+  const plateClicks = useRef(0);
+  const relayRef = useRef<RelayClient | null>(null);
+  const playingRef = useRef(false); playingRef.current = playing;
+  const recordingRef = useRef(false); recordingRef.current = recording;
+
+  const duration = projectDuration(project);
+  const selectedLane = project.tracks.find((t) => t.id === selectedId) ?? project.tracks[0] ?? null;
+  const armedLane = project.tracks.find((t) => t.armed) ?? null;
+
+  const notify = useCallback((msg: string) => setStatus(msg), []);
+
+  /** Apply a project change; label!=null pushes an undo snapshot. */
+  const update = useCallback((next: AppProject, label?: string) => {
+    if (label) {
+      undoRef.current.push(snapshotProject(projectRef.current));
+      if (undoRef.current.length > 60) undoRef.current.shift();
+      redoRef.current = [];
+    }
+    setProject(next);
+  }, []);
+
+  const patchLane = useCallback((lane: Lane, label?: string) => {
+    const p = projectRef.current;
+    update({ ...p, tracks: p.tracks.map((t) => (t.id === lane.id ? lane : t)) }, label);
+  }, [update]);
+
+  const undo = useCallback(() => {
+    const prev = undoRef.current.pop();
+    if (!prev) { notify("これ以上戻れません"); return; }
+    redoRef.current.push(snapshotProject(projectRef.current));
+    setProject(prev); notify("元に戻しました");
+  }, [notify]);
+  const redo = useCallback(() => {
+    const next = redoRef.current.pop();
+    if (!next) return;
+    undoRef.current.push(snapshotProject(projectRef.current));
+    setProject(next); notify("やり直しました");
+  }, [notify]);
+
+  /* ---- theme / restore / autosave ---- */
+  useEffect(() => { applyTheme(theme); }, [theme]);
+  useEffect(() => {
+    (async () => {
+      const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+      if (hash.get("theme")) {
+        const { THEMES } = await import("./app/themes");
+        const t = THEMES.find((x) => x.name === hash.get("theme"));
+        if (t) setTheme(t);
+      }
+      if (hash.has("demo")) { loadDemo(); }
+      else {
+        const auto = await loadProject(AUTOSAVE_ID).catch(() => null);
+        if (auto && auto.project.tracks.some((t) => t.clips.length)) {
+          setProject(auto.project);
+          setSelectedId(auto.project.tracks[0]?.id ?? null);
+          notify("自動保存から復元しました");
+        }
+      }
+      const tab = hash.get("panel") as PanelTab | null;
+      if (tab) { setPanel(tab); setPanelOpen(true); }
+      if (hash.has("pitch")) setTimeout(() => {
+        const first = projectRef.current.tracks.find((t) => t.clips.length);
+        if (first) setPitchLaneId(first.id);
+      }, 60);
+      setSaved(await listProjects().catch(() => []));
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const id = setTimeout(() => { void saveProject(AUTOSAVE_ID, project).catch(() => {}); }, 1200);
+    return () => clearTimeout(id);
+  }, [project]);
+
+  /* ---- playback ---- */
+  const stopPlayback = useCallback((keepHead = true) => {
+    playerRef.current?.stop();
+    playerRef.current = null;
+    setPlaying(false);
+    if (!keepHead) setPlayhead(0);
+  }, []);
+
+  const startPlayback = useCallback((fromSec: number) => {
+    stopPlayback();
+    const ctx = audioCtxRef.current ?? new AudioContext({ sampleRate: 48000 });
+    audioCtxRef.current = ctx;
+    void ctx.resume();
+    const graph = buildGraph(ctx, projectRef.current, ctx.destination, { fromSec });
+    playerRef.current = { stop: graph.stop, startCtx: ctx.currentTime + 0.06, fromSec };
+    setPlaying(true);
+  }, [stopPlayback]);
+
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    const tick = () => {
+      const player = playerRef.current;
+      const ctx = audioCtxRef.current;
+      if (!player || !ctx) return;
+      const t = player.fromSec + (ctx.currentTime - player.startCtx);
+      const p = projectRef.current;
+      const loop = p.loop;
+      if (loop.enabled && loop.endTime > loop.startTime && t >= loop.endTime) {
+        startPlayback(loop.startTime);
+        return;
+      }
+      if (t >= projectDuration(p) + 0.2 && !recordingRef.current) {
+        stopPlayback(); setPlayhead(0); return;
+      }
+      setPlayhead(Math.max(0, t));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, startPlayback, stopPlayback]);
+
+  const togglePlay = useCallback(() => {
+    if (playingRef.current) stopPlayback();
+    else startPlayback(playhead >= duration ? 0 : playhead);
+  }, [duration, playhead, startPlayback, stopPlayback]);
+
+  /* ---- recording ---- */
+  const finishRecording = useCallback(async () => {
+    const rec = recRef.current;
+    if (!rec) return;
+    recRef.current = null;
+    setRecording(false);
+    stopPlayback();
+    const { channels, sampleRate } = await rec.session.stop();
+    const p = projectRef.current;
+    const lane = p.tracks.find((t) => t.id === rec.laneId);
+    if (!lane || channels[0].length < sampleRate * 0.1) { notify("録音が短すぎました"); return; }
+    const takeNo = lane.takes.length + 1;
+    const loop = p.loop;
+    let takes = [...lane.takes];
+    let nextLane: Lane;
+    if (rec.punch && laneClip(lane)) {
+      // Punch-in: splice captured audio into the selection range.
+      const clip = laneClip(lane)!;
+      const offsetSec = rec.punch.start - rec.startSec;
+      const startSample = Math.max(0, Math.floor(offsetSec * sampleRate));
+      const punched = channels.map((ch) => ch.subarray(startSample));
+      const spliced = spliceRange(clip.rawChannels, punched, clip.sampleRate,
+        rec.punch.start - clip.startTime, rec.punch.end - clip.startTime);
+      takes.push({ id: uid("take"), name: `テイク${takeNo}（パンチ）`, channels, sampleRate, createdAt: Date.now() });
+      const newClip = clipFromChannels(clip.name, spliced, clip.sampleRate, clip.startTime);
+      nextLane = { ...lane, clips: [newClip], takes };
+      notify(`パンチイン完了（${fmtTime(rec.punch.start)}〜${fmtTime(rec.punch.end)}）`);
+    } else if (loopRec && loop.enabled && loop.endTime > loop.startTime) {
+      // Loop recording: split the capture into loop-length takes.
+      const loopLen = Math.floor((loop.endTime - loop.startTime) * sampleRate);
+      const passes = Math.max(1, Math.floor(channels[0].length / loopLen));
+      for (let i = 0; i < passes; i++) {
+        takes.push({
+          id: uid("take"), name: `テイク${takeNo + i}（ループ${i + 1}周目）`,
+          channels: channels.map((ch) => ch.slice(i * loopLen, (i + 1) * loopLen)),
+          sampleRate, createdAt: Date.now(),
+        });
+      }
+      const last = takes[takes.length - 1];
+      const clip = clipFromChannels(lane.name, last.channels, sampleRate, loop.startTime);
+      nextLane = { ...lane, clips: [clip], takes };
+      notify(`ループ録音 ${passes}周分をテイクに保存しました`);
+    } else {
+      takes.push({ id: uid("take"), name: `テイク${takeNo}`, channels, sampleRate, createdAt: Date.now() });
+      const clip = clipFromChannels(lane.name, channels, sampleRate, rec.startSec);
+      nextLane = { ...lane, clips: [clip], takes };
+      notify(`録音完了（${fmtTime(channels[0].length / sampleRate)}）`);
+    }
+    update({ ...p, tracks: p.tracks.map((t) => (t.id === lane.id ? nextLane : t)) }, "録音");
+  }, [loopRec, notify, stopPlayback, update]);
+
+  const toggleRecord = useCallback(async () => {
+    if (recordingRef.current) { await finishRecording(); return; }
+    const lane = projectRef.current.tracks.find((t) => t.armed);
+    if (!lane) { notify("RECアームされたレーンがありません"); return; }
+    try {
+      const punch = selection && laneClip(lane) ? selection : null;
+      const startSec = punch ? Math.max(0, punch.start - 2) : playhead;
+      if (countInBeats > 0) {
+        notify("カウントイン…");
+        await countIn(projectRef.current.bpm, countInBeats, setCountBeat);
+        setCountBeat(0);
+      }
+      const session = await startCapture();
+      recRef.current = { session, laneId: lane.id, startSec, punch };
+      setRecording(true);
+      startPlayback(startSec);
+      notify(punch ? "パンチイン録音中" : "録音中");
+      const meterTick = () => {
+        if (!recRef.current) return;
+        const buf = session.recent();
+        const t = tunerReading(buf, session.ctx.sampleRate);
+        setMeter({
+          db: levelDb(buf),
+          note: t ? `${NOTE_NAMES[((Math.round(t.midi) % 12) + 12) % 12]}${Math.floor(Math.round(t.midi) / 12) - 1} ${t.cents >= 0 ? "+" : ""}${t.cents}¢` : "",
+        });
+        requestAnimationFrame(meterTick);
+      };
+      meterTick();
+    } catch (e) {
+      notify(`マイクを開けませんでした: ${e instanceof Error ? e.message : e}`);
+    }
+  }, [countInBeats, finishRecording, notify, playhead, selection, startPlayback]);
+
+  /* ---- lanes / import / demo ---- */
+  const addLane = () => {
+    if (project.tracks.length >= MAX_TRACKS) { notify(`トラックは最大${MAX_TRACKS}本です`); return; }
+    const lane = newLane(`トラック${project.tracks.length + 1}`);
+    update({ ...project, tracks: [...project.tracks, lane] }, "レーン追加");
+    setSelectedId(lane.id);
+  };
+  const deleteLane = (lane: Lane) => {
+    if (project.tracks.length <= 1) { notify("最後の1本は消せません"); return; }
+    update({ ...project, tracks: project.tracks.filter((t) => t.id !== lane.id) }, "レーン削除");
+    notify(`「${lane.name}」を削除しました（Ctrl+Zで戻せます）`);
+  };
+
+  const importAudioFile = useCallback(async (file: File) => {
+    try {
+      const ctx = audioCtxRef.current ?? new AudioContext({ sampleRate: 48000 });
+      audioCtxRef.current = ctx;
+      const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+      const channels = Array.from({ length: buf.numberOfChannels }, (_, c) =>
+        new Float32Array(buf.getChannelData(c)));
+      const role = guessTrackRole(file.name);
+      const p = projectRef.current;
+      const empty = p.tracks.find((t) => !laneClip(t));
+      const name = file.name.replace(/\.[^.]+$/, "");
+      if (empty) {
+        const lane: Lane = {
+          ...empty, name, role, color: ROLE_COLORS[role],
+          clips: [clipFromChannels(name, channels, buf.sampleRate, 0)],
+        };
+        update({ ...p, tracks: p.tracks.map((t) => (t.id === empty.id ? lane : t)) }, "伴奏取り込み");
+        setSelectedId(empty.id);
+      } else if (p.tracks.length < MAX_TRACKS) {
+        const lane = newLane(name, role);
+        lane.clips = [clipFromChannels(name, channels, buf.sampleRate, 0)];
+        update({ ...p, tracks: [...p.tracks, lane] }, "伴奏取り込み");
+        setSelectedId(lane.id);
+      } else { notify(`トラック上限（${MAX_TRACKS}本）のため取り込めません`); return; }
+      notify(`「${file.name}」を取り込みました`);
+    } catch (e) {
+      notify(`読み込めませんでした: ${e instanceof Error ? e.message : e}`);
+    }
+  }, [notify, update]);
+
+  const loadDemo = useCallback(() => {
+    const demo = createDemoStems(48000);
+    const keep = demo.stems.filter((s) => s.role !== "harmony").slice(0, MAX_TRACKS);
+    const tracks: Lane[] = keep.map((s, i) => {
+      const lane = newLane(s.name, s.role);
+      lane.color = ROLE_COLORS[s.role];
+      lane.armed = i === 0;
+      lane.clips = [clipFromChannels(s.name, s.channels, s.sampleRate, 0)];
+      return lane;
+    });
+    update({ ...newProject("デモ（歓喜の歌）"), bpm: demo.bpm, tracks }, "デモ生成");
+    setSelectedId(tracks[0]?.id ?? null);
+    setPlayhead(0);
+    notify("合成デモボーカルを生成しました。ピッチ編集で補正を試せます");
+  }, [notify, update]);
+
+  const onPlateClick = () => {
+    plateClicks.current += 1;
+    if (plateClicks.current >= 5) { plateClicks.current = 0; loadDemo(); }
+  };
+
+  /* ---- mix / harmony / export ---- */
+  const autoMix = () => {
+    const result = buildAutoMixProject(projectRef.current);
+    if (!result) { notify("音声のあるトラックがありません"); return; }
+    const next = result.project as AppProject;
+    next.tracks = next.tracks.map((t, i) => ({ ...t, takes: projectRef.current.tracks[i]?.takes ?? [] }));
+    update(next, "おまかせミックス");
+    notify(result.summary);
+  };
+
+  const addHarmony = useCallback((source: Lane, preset: string, chord?: string) => {
+    const p = projectRef.current;
+    const lanes = generateHarmonyLanes(source, preset, chord);
+    if (!lanes.length) { notify("ハモリを作れませんでした"); return; }
+    const room = MAX_TRACKS - p.tracks.length;
+    if (room <= 0) { notify(`トラック上限（${MAX_TRACKS}本）のため追加できません`); return; }
+    const added = lanes.slice(0, room);
+    update({ ...p, tracks: [...p.tracks, ...added] }, "ハモリ生成");
+    notify(`ハモリを${added.length}本追加しました${added.length < lanes.length ? `（上限で${lanes.length - added.length}本省略）` : ""}`);
+  }, [notify, update]);
+
+  const doExport = async (
+    kind: "wav" | "mp3" | "stems" | "midi" | "handoff" | "video",
+    opts: { normalize: boolean; videoStyle: "waveform" | "tracks"; aspect: "9:16" | "16:9" | "1:1" },
+  ) => {
+    const p = projectRef.current;
+    setBusy("書き出し中…");
+    try {
+      if (kind === "wav" || kind === "mp3") {
+        const mix = await renderMix(p, { normalizeLufs: opts.normalize ? p.master.targetLufs : null });
+        const bytes = kind === "wav"
+          ? new Uint8Array(encodeWav(mix.channels, mix.sampleRate, 16))
+          : await encodeMp3(mix.channels, mix.sampleRate, 192);
+        notify(`保存しました: ${await saveBytes(bytes, `${p.name}.${kind}`, kind === "wav" ? "audio/wav" : "audio/mpeg")}`);
+      } else if (kind === "stems") {
+        const entries = [];
+        for (const lane of p.tracks) {
+          if (!laneClip(lane)) continue;
+          const mix = await renderMix(p, { soloOnlyId: lane.id, normalizeLufs: opts.normalize ? p.master.targetLufs : null });
+          entries.push({ name: `${lane.name.replace(/[\\/:*?"<>|]/g, "_")}.wav`, data: new Uint8Array(encodeWav(mix.channels, mix.sampleRate, 16)) });
+        }
+        if (!entries.length) throw new Error("音声のあるトラックがありません");
+        notify(`保存しました: ${await saveBytes(writeZip(entries), `${p.name}-stems.zip`, "application/zip")}`);
+      } else if (kind === "midi") {
+        const lane = selectedLane;
+        const clip = lane && laneClip(lane);
+        if (!lane || !clip) throw new Error("MIDI化するトラックを選んでください");
+        ensureAnalysis(clip, lane);
+        const bytes = encodeMidiFile(blobsToMidiNotes(clip.blobs, clip.startTime), p.bpm, lane.name);
+        notify(`保存しました: ${await saveBytes(bytes, `${lane.name}.mid`, "audio/midi")}`);
+      } else if (kind === "handoff") {
+        notify(`保存しました: ${await saveBytes(exportHandoffZip(p), `${p.name}-handoff.zip`, "application/zip")}`);
+      } else {
+        const video = await renderVideo(p, {
+          style: opts.videoStyle, aspect: opts.aspect,
+          onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+        });
+        notify(`保存しました: ${await saveBytes(video.bytes, `${p.name}.${video.ext}`, video.mime)}`);
+      }
+    } catch (e) {
+      notify(`書き出し失敗: ${e instanceof Error ? e.message : e}`);
+    } finally { setBusy(null); }
+  };
+
+  const referenceMatch = async () => {
+    const file = await pickFile("audio/*");
+    if (!file) return;
+    setBusy("リファレンス解析中…");
+    try {
+      const ctx = audioCtxRef.current ?? new AudioContext({ sampleRate: 48000 });
+      audioCtxRef.current = ctx;
+      const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+      const ref = Array.from({ length: buf.numberOfChannels }, (_, c) => new Float32Array(buf.getChannelData(c)));
+      const mix = await renderMix(projectRef.current, { normalizeLufs: null });
+      const plan = planReferenceMastering(mix.channels, ref, mix.sampleRate, projectRef.current.master);
+      update({ ...projectRef.current, master: plan.master }, "リファレンスマッチング");
+      notify(plan.summary);
+    } catch (e) { notify(`失敗: ${e instanceof Error ? e.message : e}`); }
+    finally { setBusy(null); }
+  };
+  const profileMaster = async (profileId: string) => {
+    setBusy("マスタリング解析中…");
+    try {
+      const mix = await renderMix(projectRef.current, { normalizeLufs: null });
+      const plan = planProfileMastering(mix.channels, mix.sampleRate, projectRef.current.master, profileId);
+      update({ ...projectRef.current, master: plan.master }, "マスタリング");
+      notify(plan.summary);
+    } catch (e) { notify(`失敗: ${e instanceof Error ? e.message : e}`); }
+    finally { setBusy(null); }
+  };
+
+  const importHandoff = async () => {
+    const file = await pickFile(".zip,application/zip");
+    if (!file) return;
+    try {
+      const parsed = await parseHandoffZip(new Uint8Array(await file.arrayBuffer()));
+      const proj = studioProjectFromHandoff(parsed, ({ track, startTime }) =>
+        clipFromChannels(track.name, track.channels, track.sampleRate, startTime));
+      const tracks: Lane[] = proj.tracks.slice(0, MAX_TRACKS).map((t) => ({ ...t, takes: [] }));
+      if (tracks.length) tracks[0].armed = true;
+      update({ ...proj, tracks }, "受け渡し読み込み");
+      setSelectedId(tracks[0]?.id ?? null);
+      notify(`「${parsed.title}」を開きました${proj.tracks.length > MAX_TRACKS ? `（${proj.tracks.length - MAX_TRACKS}本は上限で省略）` : ""}${parsed.warnings.length ? ` / ${parsed.warnings[0]}` : ""}`);
+    } catch (e) { notify(`開けませんでした: ${e instanceof Error ? e.message : e}`); }
+  };
+
+  /* ---- MCP relay ---- */
+  const mcpHost = useMemo<McpHost>(() => ({
+    getProject: () => projectRef.current,
+    updateProject: (p, label) => { update(p, label); notify(`MCP: ${label}`); },
+    listSavedProjects: () => listProjects(),
+    isPlaying: () => playingRef.current,
+    isRecording: () => recordingRef.current,
+  }), [notify, update]);
+
+  useEffect(() => {
+    if (!relayRef.current) relayRef.current = new RelayClient(mcpHost, setRelayStatus);
+    if (relayOn) void relayRef.current.start(creds);
+    else relayRef.current.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [relayOn, creds]);
+
+  /* ---- keyboard shortcuts ---- */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
+      if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+      else if (e.key === "r" || e.key === "R") { void toggleRecord(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void saveProject(uid("proj"), projectRef.current).then(async () => {
+          setSaved(await listProjects()); notify("保存しました");
+        });
+      }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
+      else if (e.key === "Delete" && selectedLane) deleteLane(selectedLane);
+      else if (e.key === "Home") { stopPlayback(); setPlayhead(0); }
+      else if (e.key === "?") setHelp((h) => !h);
+      else if (e.key === "Escape") { setHelp(false); setPitchLaneId(null); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  /* ---- takes ---- */
+  const adoptTake = (lane: Lane, takeId: string) => {
+    const take = lane.takes.find((t) => t.id === takeId); if (!take) return;
+    const clip = clipFromChannels(lane.name, take.channels, take.sampleRate, laneClip(lane)?.startTime ?? 0);
+    patchLane({ ...lane, clips: [clip] }, "テイク採用");
+    notify(`「${take.name}」を採用しました`);
+  };
+  const compTake = (lane: Lane, takeId: string) => {
+    const take = lane.takes.find((t) => t.id === takeId);
+    const clip = laneClip(lane);
+    if (!take || !clip || !selection) return;
+    const spliced = spliceRange(clip.rawChannels, take.channels, clip.sampleRate,
+      selection.start - clip.startTime, selection.end - clip.startTime);
+    patchLane({ ...lane, clips: [clipFromChannels(clip.name, spliced, clip.sampleRate, clip.startTime)] }, "コンピング");
+    notify(`${fmtTime(selection.start)}〜${fmtTime(selection.end)}を「${take.name}」へ差し替えました`);
+  };
+
+  const pitchLane = project.tracks.find((t) => t.id === pitchLaneId) ?? null;
+  const meterPct = Math.max(0, Math.min(100, ((meter.db + 60) / 60) * 100));
+
+  return (
+    <div className="chassis"
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault(); setDragOver(false);
+        const file = e.dataTransfer.files[0];
+        if (file) {
+          if (file.name.toLowerCase().endsWith(".zip")) {
+            void (async () => {
+              try {
+                const parsed = await parseHandoffZip(new Uint8Array(await file.arrayBuffer()));
+                const proj = studioProjectFromHandoff(parsed, ({ track, startTime }) =>
+                  clipFromChannels(track.name, track.channels, track.sampleRate, startTime));
+                const tracks: Lane[] = proj.tracks.slice(0, MAX_TRACKS).map((t) => ({ ...t, takes: [] }));
+                if (tracks.length) tracks[0].armed = true;
+                update({ ...proj, tracks }, "受け渡し読み込み");
+                notify(`「${parsed.title}」を開きました`);
+              } catch (err) { notify(`開けませんでした: ${err instanceof Error ? err.message : err}`); }
+            })();
+          } else void importAudioFile(file);
+        }
+      }}>
+      {dragOver && <div className="drop-hint">伴奏ファイル / 受け渡しzipをドロップ</div>}
+
+      <header className="topbar">
+        <button className="plate" onClick={onPlateClick} title="モデルプレート">
+          <div className="model">ut<b>AI</b>te WR-25</div>
+          <div className="sub">VOCAL RECORDER{isTauri() ? " · WINDOWS" : " · WEB"}</div>
+        </button>
+        <input className="proj-name" value={project.name} aria-label="プロジェクト名"
+          onChange={(e) => update({ ...project, name: e.target.value })} />
+        <div className="bpm-box">
+          <span className="silk">BPM</span>
+          <input type="number" min={40} max={240} value={project.bpm} aria-label="BPM"
+            onChange={(e) => update({ ...project, bpm: Math.max(40, Math.min(240, Number(e.target.value) || 120)) })} />
+        </div>
+        <span className="spacer" />
+        {([["track", "トラック調整"], ["export", "書き出し"], ["project", "プロジェクト"], ["settings", "設定"]] as [PanelTab, string][])
+          .map(([tab, label]) => (
+            <Key key={tab} variant={panelOpen && panel === tab ? "accent-on" : ""}
+              onClick={() => { if (panel === tab) setPanelOpen(!panelOpen); else { setPanel(tab); setPanelOpen(true); } }}>
+              {label}
+            </Key>
+          ))}
+        <Key onClick={() => setHelp(true)} title="ヘルプ (?)">?</Key>
+      </header>
+
+      <section className="lcd-bezel">
+        <span className="screw tl" /><span className="screw tr" />
+        <span className="screw bl" /><span className="screw br" />
+        <div className="lcd">
+          <div className="lcd-top">
+            <span className={`rec-led ${recording ? "on" : ""}`} />
+            <span className="lcd-time">{fmtTime(playhead)}</span>
+            <span className={`lcd-state ${recording ? "rec" : ""}`}>
+              {recording ? "● REC" : playing ? "▶ PLAY" : "■ STOP"}
+            </span>
+            <div className="lcd-meta">
+              <span>ARM <b>{armedLane?.name ?? "なし"}</b></span>
+              {recording && <span>LEVEL <b>{Number.isFinite(meter.db) ? `${meter.db.toFixed(0)}dB` : "-∞"}</b></span>}
+              {recording && meter.note && <span>TUNER <b>{meter.note}</b></span>}
+              <span>LEN <b>{fmtTime(duration)}</b></span>
+              {selection && <span>SEL <b>{fmtTime(selection.start)}-{fmtTime(selection.end)}</b></span>}
+            </div>
+          </div>
+          <div className="meter"><div style={{ width: `${recording ? meterPct : 0}%` }} /></div>
+          <LcdWave project={project} playhead={playhead} selection={selection}
+            selectedLaneId={selectedLane?.id ?? null} accent={theme.panelAccent}
+            onSeek={(sec) => { setPlayhead(sec); if (playing) startPlayback(sec); }}
+            onSelect={setSelection}
+            onTrim={(laneId, startSec, endSec) => {
+              const lane = project.tracks.find((t) => t.id === laneId);
+              const clip = lane && laneClip(lane);
+              if (!lane || !clip) return;
+              const offset = Math.max(0, Math.min(startSec, clip.totalDuration - 0.1));
+              const dur = Math.max(0.1, Math.min(endSec - offset, clip.totalDuration - offset));
+              patchLane({ ...lane, clips: [{ ...clip, offset, duration: dur }] });
+            }} />
+        </div>
+        <div className="lcd-silk"><span>utAIte WR-25</span><span>STEREO VOCAL STUDIO</span></div>
+      </section>
+
+      <main className="main">
+        <div className="lanes">
+          {project.tracks.map((lane, i) => (
+            <LaneRow key={lane.id} lane={lane} index={i}
+              selected={selectedLane?.id === lane.id}
+              playhead={playhead} duration={duration}
+              onSelect={() => setSelectedId(lane.id)}
+              onChange={(patch, label) => {
+                if (patch.armed) {
+                  update({
+                    ...project,
+                    tracks: project.tracks.map((t) =>
+                      t.id === lane.id ? { ...t, ...patch } : { ...t, armed: false }),
+                  }, label);
+                  setSelectedId(lane.id);
+                } else patchLane({ ...lane, ...patch }, label);
+              }}
+              onDelete={() => deleteLane(lane)}
+              onOpenPitch={() => { setSelectedId(lane.id); setPitchLaneId(lane.id); }}
+            />
+          ))}
+          {project.tracks.length < MAX_TRACKS && (
+            <Key onClick={addLane}>＋ レーン追加（最大{MAX_TRACKS}本）</Key>
+          )}
+        </div>
+
+        {panelOpen && (
+          <aside className="panel">
+            <div className="panel-head">
+              <span className="title">
+                {{ track: `トラック調整 — ${selectedLane?.name ?? ""}`, export: "書き出し", project: "プロジェクト", settings: "設定" }[panel]}
+              </span>
+              <span style={{ flex: 1 }} />
+              <Key small onClick={() => setPanelOpen(false)}>閉じる</Key>
+            </div>
+            {panel === "track" && (
+              <TrackPanel lane={selectedLane} duration={duration} selection={selection}
+                onChange={patchLane}
+                onAdoptTake={(id) => selectedLane && adoptTake(selectedLane, id)}
+                onCompTake={(id) => selectedLane && compTake(selectedLane, id)}
+                onDeleteTake={(id) => selectedLane && patchLane(
+                  { ...selectedLane, takes: selectedLane.takes.filter((t) => t.id !== id) }, "テイク削除")} />
+            )}
+            {panel === "export" && (
+              <ExportPanel project={project} busy={busy}
+                onMasterChange={(patch, label) => update({ ...project, master: { ...project.master, ...patch } }, label)}
+                onExport={(kind, opts) => void doExport(kind, opts)}
+                onReferenceMatch={() => void referenceMatch()}
+                onProfileMaster={(id) => void profileMaster(id)} />
+            )}
+            {panel === "project" && (
+              <ProjectPanel project={project} saved={saved}
+                onSave={() => void saveProject(uid("proj"), project).then(async () => {
+                  setSaved(await listProjects()); notify("保存しました");
+                })}
+                onNew={() => { stopPlayback(); update(newProject(), "新規プロジェクト"); setPlayhead(0); setSelection(null); }}
+                onOpen={(id) => void loadProject(id).then((rec) => {
+                  if (rec) { update(rec.project, "プロジェクトを開く"); setPlayhead(0); notify(`「${rec.name}」を開きました`); }
+                })}
+                onDeleteSaved={(id) => void deleteProject(id).then(async () => setSaved(await listProjects()))}
+                onImportHandoff={() => void importHandoff()}
+                onImportAudio={() => void pickFile("audio/*,.wav,.mp3,.m4a,.flac,.ogg").then((f) => f && importAudioFile(f))}
+              />
+            )}
+            {panel === "settings" && (
+              <SettingsPanel theme={theme} onTheme={setTheme} creds={creds}
+                relayOn={relayOn} relayStatus={relayStatus}
+                onRelayToggle={(on) => { setRelayOn(on); setRelayEnabled(on); }}
+                onRegenerate={() => { setCreds(regenerateCredentials()); notify("接続URLを再生成しました（旧URLは無効）"); }}
+                notify={notify} />
+            )}
+          </aside>
+        )}
+      </main>
+
+      <footer className="transport">
+        <Key title="頭出し (Home)" onClick={() => { stopPlayback(); setPlayhead(0); }}>⏮</Key>
+        <Key variant="primary" title="再生/一時停止 (Space)" onClick={togglePlay}>
+          {playing ? "⏸ 一時停止" : "▶ 再生"}
+        </Key>
+        <Key title="停止" onClick={() => { stopPlayback(); setPlayhead(0); }}>■ 停止</Key>
+        <Key variant={recording ? "rec-on" : "rec"} title="録音 (R)" onClick={() => void toggleRecord()}>
+          {recording ? "● 録音停止" : "● 録音"}
+        </Key>
+        {countBeat > 0 && <span className="countin-num">{countBeat}</span>}
+        <Key small variant={countInBeats > 0 ? "accent-on" : ""}
+          title="カウントイン拍数" onClick={() => setCountInBeats(countInBeats === 4 ? 2 : countInBeats === 2 ? 0 : 4)}>
+          カウント{countInBeats > 0 ? countInBeats : "OFF"}
+        </Key>
+        <Key small variant={project.loop.enabled ? "accent-on" : ""}
+          title="選択範囲をループ（未選択なら全体）"
+          onClick={() => update({
+            ...project,
+            loop: {
+              enabled: !project.loop.enabled,
+              startTime: selection?.start ?? 0,
+              endTime: selection?.end ?? Math.max(duration, 4),
+            },
+          })}>ループ</Key>
+        <Key small variant={loopRec ? "accent-on" : ""} title="ループ録音（周回ごとにテイク保存）"
+          onClick={() => setLoopRec(!loopRec)}>ループ録音</Key>
+        <Key onClick={autoMix} title="役割別にバランス・EQ・空間系を自動調整">おまかせミックス</Key>
+        <Key onClick={() => void pickFile("audio/*,.wav,.mp3,.m4a,.flac,.ogg").then((f) => f && importAudioFile(f))}>
+          伴奏取り込み
+        </Key>
+        <Key onClick={undo} title="元に戻す (Ctrl+Z)">↩ Undo</Key>
+        <span className="status-line" role="status">{busy ?? status}</span>
+      </footer>
+
+      {pitchLane && (
+        <PitchEditor lane={pitchLane}
+          guideLane={project.tracks.find((t) => t.id !== pitchLane.id && laneClip(t)) ?? null}
+          playhead={playhead}
+          onChange={patchLane}
+          onHarmony={(preset, chord) => addHarmony(pitchLane, preset, chord)}
+          onClose={() => setPitchLaneId(null)}
+          notify={notify} />
+      )}
+
+      {help && (
+        <div className="overlay" onClick={() => setHelp(false)}>
+          <div className="help-card" onClick={(e) => e.stopPropagation()}>
+            <h2>utAIte WR-25 操作ガイド</h2>
+            <table><tbody>
+              <tr><td>Space</td><td>再生 / 一時停止</td></tr>
+              <tr><td>R</td><td>録音開始 / 停止（RECアーム中のレーンへ）</td></tr>
+              <tr><td>Ctrl+S</td><td>プロジェクト保存</td></tr>
+              <tr><td>Ctrl+Z / Ctrl+Y</td><td>Undo / Redo</td></tr>
+              <tr><td>Delete</td><td>選択レーン削除（Undo可）</td></tr>
+              <tr><td>Home</td><td>頭出し</td></tr>
+              <tr><td>Esc</td><td>編集画面・ヘルプを閉じる</td></tr>
+              <tr><td>LCDドラッグ</td><td>範囲選択（パンチイン / ループ / コンピング用）</td></tr>
+              <tr><td>LCD黄ハンドル</td><td>選択トラックのトリム</td></tr>
+              <tr><td>ファイルドロップ</td><td>伴奏取り込み / 受け渡しzip読み込み</td></tr>
+            </tbody></table>
+            <p className="note" style={{ marginTop: 10 }}>
+              録音はカウントイン後に始まります。範囲を選んでから録音するとパンチイン、
+              ループ＋ループ録音で周回ごとにテイクが溜まります。テイクの採用・範囲差替は
+              トラック調整パネルから。AI連携（MCP）は設定パネルから有効化できます。
+            </p>
+            <div className="btn-row" style={{ marginTop: 12 }}>
+              <Key variant="primary" onClick={() => setHelp(false)}>閉じる</Key>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
