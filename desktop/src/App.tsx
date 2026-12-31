@@ -9,7 +9,7 @@ import {
   projectDuration, ROLE_COLORS, snapshotProject, spliceRange, uid,
   type AppProject, type Lane,
 } from "./app/model";
-import { countIn, levelDb, startCapture, tunerReading, type RecSession } from "./app/recorder";
+import { countIn, levelDb, micErrorMessage, startCapture, tunerReading, type RecSession } from "./app/recorder";
 import { applyTheme, initialTheme, type ThemeDef } from "./app/themes";
 import { renderVideo } from "./app/video";
 import { LcdWave } from "./components/LcdWave";
@@ -265,7 +265,7 @@ export default function App() {
       };
       meterTick();
     } catch (e) {
-      notify(`マイクを開けませんでした: ${e instanceof Error ? e.message : e}`);
+      notify(micErrorMessage(e));
     }
   }, [countInBeats, finishRecording, notify, playhead, selection, startPlayback]);
 

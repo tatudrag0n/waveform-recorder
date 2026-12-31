@@ -182,3 +182,26 @@ describe("JSON-RPC / MCP dispatch", () => {
     expect(JSON.parse(r.body!).error.code).toBe(-32601);
   });
 });
+
+import { micErrorMessage } from "../src/app/recorder";
+import recorderSrc from "../src/app/recorder.ts?raw";
+import workletSrc from "../public/capture-worklet.js?raw";
+
+describe("microphone error guidance", () => {
+  it("maps permission denial to Windows privacy settings guidance", () => {
+    const msg = micErrorMessage(new DOMException("denied", "NotAllowedError"));
+    expect(msg).toContain("プライバシーとセキュリティ");
+  });
+  it("maps missing device and busy device to actionable guidance", () => {
+    expect(micErrorMessage(new DOMException("none", "NotFoundError"))).toContain("入力デバイス");
+    expect(micErrorMessage(new DOMException("busy", "NotReadableError"))).toContain("他のアプリ");
+  });
+  it("keeps unknown errors visible", () => {
+    expect(micErrorMessage(new Error("boom"))).toContain("boom");
+  });
+  it("worklet is a static same-origin file, not a Blob URL (CSP script-src 'self')", () => {
+    expect(recorderSrc).not.toContain("createObjectURL(new Blob([WORKLET_SRC]");
+    expect(recorderSrc).toContain("capture-worklet.js");
+    expect(workletSrc).toContain('registerProcessor("utaite-capture"');
+  });
+});

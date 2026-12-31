@@ -1,22 +1,32 @@
 /**
- * Microphone capture via getUserMedia + AudioWorklet (inline Blob module,
- * no extra file for Tauri to serve). Falls back to ScriptProcessorNode only
- * when AudioWorklet is unavailable (deprecated, runs on main thread — kept
- * as a last resort so recording still works in old WebViews).
+ * Microphone capture via getUserMedia + AudioWorklet. The worklet module is
+ * a static same-origin file (public/capture-worklet.js): loading it from a
+ * Blob URL is blocked by the app CSP (script-src 'self') in WebView2, which
+ * broke recording in v0.1.0. Falls back to ScriptProcessorNode when
+ * AudioWorklet is unavailable or its module fails to load (deprecated, runs
+ * on main thread — kept as a last resort so recording still works).
  * Capture is raw Float32 mono; monitoring is NOT routed to output (feedback).
  */
 import { yinDetectWindow } from "../dsp/pitchAnalysis";
 
-const WORKLET_SRC = `
-class Capture extends AudioWorkletProcessor {
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (ch) this.port.postMessage(ch.slice(0));
-    return true;
+/** User-facing explanation + remedy for a microphone-open failure. */
+export function micErrorMessage(e: unknown): string {
+  const name = e instanceof DOMException ? e.name : "";
+  const detail = e instanceof Error ? e.message : String(e);
+  switch (name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "マイクの使用が許可されていません。Windowsの「設定 > プライバシーとセキュリティ > マイク」で、マイクへのアクセスとデスクトップアプリのアクセスがオンになっているか確認してください。";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "使えるマイクが見つかりません。マイクが接続されているか、Windowsのサウンド設定で入力デバイスが選ばれているか確認してください。";
+    case "NotReadableError":
+    case "AbortError":
+      return "マイクを開けませんでした。他のアプリがマイクを使っていないか確認して、もう一度試してください。";
+    default:
+      return `マイクを開けませんでした: ${detail}`;
   }
 }
-registerProcessor("utaite-capture", Capture);
-`;
 
 export interface RecSession {
   stream: MediaStream;
@@ -47,15 +57,22 @@ export async function startCapture(deviceId?: string): Promise<RecSession> {
     recentBuf = merged;
   };
   let cleanup: () => void = () => {};
+  let workletReady = false;
   if (ctx.audioWorklet) {
-    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
-    await ctx.audioWorklet.addModule(url);
-    URL.revokeObjectURL(url);
-    const node = new AudioWorkletNode(ctx, "utaite-capture");
-    node.port.onmessage = (e) => onChunk(e.data as Float32Array);
-    source.connect(node);
-    cleanup = () => { node.disconnect(); source.disconnect(); };
-  } else {
+    try {
+      await ctx.audioWorklet.addModule(`${import.meta.env.BASE_URL}capture-worklet.js`);
+      const node = new AudioWorkletNode(ctx, "utaite-capture");
+      node.port.onmessage = (e) => onChunk(e.data as Float32Array);
+      source.connect(node);
+      cleanup = () => { node.disconnect(); source.disconnect(); };
+      workletReady = true;
+    } catch {
+      // Module load failed (CSP, old WebView, ...): fall through to the
+      // ScriptProcessor path instead of failing the recording outright.
+      workletReady = false;
+    }
+  }
+  if (!workletReady) {
     // Fallback only: ScriptProcessorNode (deprecated).
     const node = ctx.createScriptProcessor(4096, 1, 1);
     node.onaudioprocess = (e) => onChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
