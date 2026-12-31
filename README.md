@@ -16,6 +16,21 @@ AIに貼るだけで接続できます。
 > enable remote connection in the app, copy the connection
 > prompt, and paste it into ChatGPT / Claude Code / Cursor.
 
+## Windows版
+
+Windows向けデスクトップ版（Tauri製、Electron不使用）もあります。
+録音・ピッチ編集・ハモリ・おまかせミックス・書き出し・受け渡しzip・
+MCPリモート接続まで、Android版とほぼ同等の機能をPCで使えます。
+
+入手方法: [Releases](https://github.com/tatudrag0n/waveform-recorder/releases/tag/desktop-v0.1.0)
+から `utaite-wr25_0.1.0_x64-setup.exe`（インストーラ）または
+`utaite-wr25_0.1.0_x64-portable.exe`（インストール不要の単体exe）を
+ダウンロードしてください。Microsoft Edge WebView2ランタイムが必要です
+（現行のWindows 10/11には標準搭載）。
+
+バイナリはコード署名されていないため、初回実行時にWindows SmartScreenの
+警告が表示される場合があります。「詳細情報」→「実行」で起動できます。
+
 ## 何ができるか
 
 - **録音**: 最大4トラック、カウントイン付き重ね録り、パンチイン、
