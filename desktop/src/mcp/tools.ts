@@ -76,7 +76,7 @@ export const TOOLS: ToolDef[] = [
     run: async (host) => {
       const p = host.getProject();
       return {
-        app: "utAIte WR-25 (Windows/Tauri)", version: "0.1.1",
+        app: "utAIte WR-25 (Windows/Tauri)", version: "0.2.0",
         project: p.name, bpm: p.bpm, trackCount: p.tracks.length,
         durationSec: +projectDuration(p).toFixed(2),
         playing: host.isPlaying(), recording: host.isRecording(),
@@ -324,16 +324,16 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "render_video",
-    description: "波形/トラック映像の動画書き出し（webm/mp4、実時間レンダリング）。base64で返却",
+    description: "動画書き出し（立ち絵/波形/トラック/カラオケ/歌詞/ジャケット、字幕付き、webm/mp4、実時間）。base64で返却",
     inputSchema: obj({
-      style: { type: "string", enum: ["waveform", "tracks"] },
+      style: { type: "string", enum: ["character", "waveform", "tracks", "karaoke", "lyrics", "jacket"] },
       aspect: { type: "string", enum: ["9:16", "16:9", "1:1"] },
     }),
     run: async (host, args) => {
       const p = host.getProject();
       if (projectDuration(p) > 180) throw new Error("MCP経由の動画は3分までです。アプリの書き出しパネルを使ってください");
       const video = await renderVideo(p, {
-        style: args.style === "tracks" ? "tracks" : "waveform",
+        style: (args.style as "character" | "waveform" | "tracks" | "karaoke" | "lyrics" | "jacket") ?? "waveform",
         aspect: (args.aspect as "9:16" | "16:9" | "1:1") ?? "9:16",
       });
       return exportResult(`${p.name}.${video.ext}`, video.mime, video.bytes);

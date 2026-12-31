@@ -42,7 +42,7 @@ async function handleOne(msg: unknown, host: McpHost): Promise<RpcOutcome> {
         body: ok(m.id, {
           protocolVersion: requested,
           capabilities: { tools: {} },
-          serverInfo: { name: "utaite-wr25-desktop", version: "0.1.1" },
+          serverInfo: { name: "utaite-wr25-desktop", version: "0.2.0" },
           instructions: "utAIte WR-25 (Windows) の歌唱スタジオ。録音開始と削除はできません。",
         }),
       };

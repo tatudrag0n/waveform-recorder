@@ -631,12 +631,19 @@ public final class Mixer {
     public static void applyLoudness(float[] stereo, int sampleRate,
                                      double targetLufs, double ceilingDb) {
         if (stereo == null || stereo.length < 2) return;
-        double current = measureLufs(stereo, sampleRate);
-        if (current <= -69) return;
-        double gainDb = Math.max(-24, Math.min(24, targetLufs - current));
-        float gain = (float) dbToGain(gainDb);
-        for (int i = 0; i < stereo.length; i++) stereo[i] *= gain;
-        applyLimiter(stereo, sampleRate, ceilingDb);
+        // Gain -> limiter, iterated: the limiter eats some loudness,
+        // so re-measure and drive the residual until the target holds
+        // under the ceiling (bounded, so peaks cannot run away).
+        for (int iter = 0; iter < 4; iter++) {
+            double current = measureLufs(stereo, sampleRate);
+            if (current <= -69) return;
+            double residual = targetLufs - current;
+            if (Math.abs(residual) < 0.15) break;
+            double gainDb = Math.max(-24, Math.min(12, residual));
+            float gain = (float) dbToGain(gainDb);
+            for (int i = 0; i < stereo.length; i++) stereo[i] *= gain;
+            applyLimiter(stereo, sampleRate, ceilingDb);
+        }
     }
 
     // -------------------------------------------------------------- helpers

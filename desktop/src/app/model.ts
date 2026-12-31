@@ -15,7 +15,11 @@ export interface Take {
 
 /** A lane is a Track plus desktop-only take storage (not in handoff format). */
 export type Lane = Track & { takes: Take[] };
-export type AppProject = Omit<StudioProject, "tracks"> & { tracks: Lane[] };
+export type AppProject = Omit<StudioProject, "tracks"> & {
+  tracks: Lane[];
+  /** 歌ってみたフローの状態（曲名・歌詞・立ち絵・動画設定）。旧保存には無い。 */
+  utaite?: import("./utaite").UtaiteState;
+};
 
 let seq = 0;
 export const uid = (p = "id") => `${p}-${Date.now().toString(36)}-${(seq++).toString(36)}`;

@@ -36,10 +36,12 @@ javac -encoding UTF-8 -d "$OUT" app/src/main/java/com/mct/waverec/WaveMath.java 
   app/src/main/java/com/mct/waverec/McpServer.java \
   app/src/main/java/com/mct/waverec/McpTools.java \
   app/src/main/java/com/mct/waverec/McpRelayClient.java \
+  app/src/main/java/com/mct/waverec/UtaiteFlow.java \
   tests/WaveMathTest.java tests/DspTest.java tests/ProjectStoreTest.java \
   tests/LiveMixerTest.java tests/PitchTest.java tests/NoiseReduceTest.java \
   tests/PitchEditTest.java tests/EditGeometryTest.java \
   tests/FeaturesTest.java tests/HandoffTest.java tests/McpTest.java \
+  tests/UtaiteFlowTest.java \
   tests/McpRelayTest.java
 java -cp "$OUT" WaveMathTest
 java -cp "$OUT" DspTest
@@ -52,6 +54,7 @@ java -cp "$OUT" EditGeometryTest
 java -cp "$OUT" FeaturesTest
 java -cp "$OUT" HandoffTest
 java -cp "$OUT" McpTest
+java -cp "$OUT" UtaiteFlowTest
 # McpRelayTest: this VM blackholes Java's default IPv6-mapped
 # loopback sockets (connect succeeds, data never arrives; verified
 # against a Python listener). preferIPv4Stack makes the client use

@@ -1,0 +1,663 @@
+package com.mct.waverec;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 歌ってみた一気通貫フローの純Java核（Android非依存・単体テスト対象）。
+ *
+ * <p>担当: フロー設定の保持、歌詞字幕のタイミング自動推定、ワンタップ
+ * 仕上げ（弱めピッチ補正→上下ハモリ→おまかせミックス→-8.5 LUFS
+ * マスター）とそのUndoスナップショット、投稿文生成、立ち絵の
+ * 音量連動モーション（口パク・揺れ）の包絡計算、立ち絵配置の幾何。
+ * 描画とファイル入出力は MainActivity / VideoExporter 側。
+ */
+public final class UtaiteFlow {
+
+    private UtaiteFlow() {}
+
+    // ------------------------------------------------------------- styles
+
+    public static final String STYLE_CHARACTER = "character"; // 立ち絵＋歌詞
+    public static final String STYLE_WAVEFORM = "waveform";   // 波形＋歌詞
+    public static final String STYLE_TRACKS = "tracks";       // トラック映像
+    public static final String STYLE_KARAOKE = "karaoke";     // カラオケ字幕
+    public static final String STYLE_LYRICS = "lyrics";       // シンプル歌詞
+    public static final String STYLE_JACKET = "jacket";       // ジャケット風
+
+    public static final String[] STYLE_IDS = {
+            STYLE_CHARACTER, STYLE_WAVEFORM, STYLE_TRACKS,
+            STYLE_KARAOKE, STYLE_LYRICS, STYLE_JACKET};
+    public static final String[] STYLE_LABELS = {
+            "立ち絵＋歌詞", "波形＋歌詞", "トラック映像",
+            "カラオケ字幕", "シンプル歌詞", "ジャケット風"};
+
+    public static String normalizeStyle(String id) {
+        if (id != null) {
+            for (String s : STYLE_IDS) if (s.equals(id)) return id;
+        }
+        return STYLE_CHARACTER;
+    }
+
+    public static String styleLabel(String id) {
+        String n = normalizeStyle(id);
+        for (int i = 0; i < STYLE_IDS.length; i++) {
+            if (STYLE_IDS[i].equals(n)) return STYLE_LABELS[i];
+        }
+        return STYLE_LABELS[0];
+    }
+
+    // ------------------------------------------------------------- settings
+
+    /** フロー全体の設定。プロジェクトに保存され、途中再開できる。 */
+    public static final class Settings {
+        /** 0伴奏 1録音 2仕上げ 3動画 4投稿 */
+        public int step = 0;
+        public String lyrics = "";
+        public boolean pitchOn = true;
+        public boolean harmonyOn = true;
+        public boolean finished = false;
+        public String styleId = STYLE_CHARACTER;
+        /** 背景: theme（テーマ単色）/ image（画像） */
+        public String bgMode = "theme";
+        public String bgImageFile = "";
+        /** 字幕の手動ずらし（秒、正で遅らせる） */
+        public double subtitleOffsetSec = 0;
+        // 立ち絵
+        public boolean characterOn = true;
+        public String characterFile = "";
+        /** 口差分（閉→開の順、最大4枚）。空なら音量連動の動きのみ。 */
+        public final List<String> mouthFiles = new ArrayList<>();
+        /** none（透過そのまま）/ circle / rect */
+        public String characterMask = "none";
+        /** center / left / right / bottom */
+        public String characterPosition = "center";
+        /** 大きさ 0.4..1.6（1=標準） */
+        public double characterScale = 1.0;
+        public boolean characterShadow = true;
+        public boolean characterOutline = false;
+        public boolean lipSyncOn = true;
+        public boolean swayOn = true;
+
+        public Settings copy() {
+            Settings s = new Settings();
+            s.step = step;
+            s.lyrics = lyrics;
+            s.pitchOn = pitchOn;
+            s.harmonyOn = harmonyOn;
+            s.finished = finished;
+            s.styleId = styleId;
+            s.bgMode = bgMode;
+            s.bgImageFile = bgImageFile;
+            s.subtitleOffsetSec = subtitleOffsetSec;
+            s.characterOn = characterOn;
+            s.characterFile = characterFile;
+            s.mouthFiles.addAll(mouthFiles);
+            s.characterMask = characterMask;
+            s.characterPosition = characterPosition;
+            s.characterScale = characterScale;
+            s.characterShadow = characterShadow;
+            s.characterOutline = characterOutline;
+            s.lipSyncOn = lipSyncOn;
+            s.swayOn = swayOn;
+            return s;
+        }
+
+        public boolean hasCharacter() {
+            return characterOn && characterFile != null
+                    && !characterFile.isEmpty();
+        }
+    }
+
+    public static final String[] STEP_LABELS =
+            {"伴奏", "録音", "仕上げ", "動画", "投稿"};
+
+    // ------------------------------------------------------------- lyrics
+
+    public static final class LyricLine {
+        public String text = "";
+        public double startSec;
+        public double endSec;
+
+        public LyricLine() {}
+
+        public LyricLine(String text, double startSec, double endSec) {
+            this.text = text;
+            this.startSec = startSec;
+            this.endSec = endSec;
+        }
+    }
+
+    /** 貼られた歌詞を行に割る。空行は落とす（字幕は行単位）。 */
+    public static List<String> parseLyricTexts(String lyrics) {
+        List<String> out = new ArrayList<>();
+        if (lyrics == null) return out;
+        for (String raw : lyrics.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (!line.isEmpty()) out.add(line);
+        }
+        return out;
+    }
+
+    /**
+     * 字幕タイミング自動推定。歌唱の音符ブロブ（無音区間で区切られた
+     * 有声区間）の総有声時間へ、各行を文字数比例で割り付ける。
+     * ブロブが無ければ歌唱PCMのエネルギー区間、それも無ければ
+     * 全尺の等分。offsetSec は手動ずらし。
+     */
+    public static List<LyricLine> estimateTiming(String lyrics,
+                                                 List<PitchEdit.Blob> blobs,
+                                                 short[] vocalPcm,
+                                                 int sampleRate,
+                                                 double vocalOffsetSec,
+                                                 double durationSec,
+                                                 double offsetSec) {
+        List<String> texts = parseLyricTexts(lyrics);
+        List<LyricLine> out = new ArrayList<>();
+        if (texts.isEmpty() || durationSec <= 0) return out;
+
+        List<double[]> voiced = voicedIntervals(blobs, vocalOffsetSec);
+        if (voiced.isEmpty() && vocalPcm != null && sampleRate > 0) {
+            voiced = energyIntervals(vocalPcm, sampleRate, vocalOffsetSec);
+        }
+        // 有声区間を duration 内に丸める。
+        List<double[]> clipped = new ArrayList<>();
+        double totalVoiced = 0;
+        for (double[] iv : voiced) {
+            double a = Math.max(0, Math.min(durationSec, iv[0]));
+            double b = Math.max(0, Math.min(durationSec, iv[1]));
+            if (b - a >= 0.05) {
+                clipped.add(new double[]{a, b});
+                totalVoiced += b - a;
+            }
+        }
+
+        double[] weights = new double[texts.size()];
+        double weightSum = 0;
+        for (int i = 0; i < texts.size(); i++) {
+            weights[i] = Math.max(2, texts.get(i).length());
+            weightSum += weights[i];
+        }
+
+        if (clipped.isEmpty() || totalVoiced <= 0) {
+            // 等分（前後に少し余白）。
+            double margin = Math.min(1.0, durationSec * 0.05);
+            double span = Math.max(0.1, durationSec - margin * 2);
+            double cursor = margin;
+            for (int i = 0; i < texts.size(); i++) {
+                double len = span * weights[i] / weightSum;
+                out.add(new LyricLine(texts.get(i),
+                        cursor + offsetSec, cursor + len + offsetSec));
+                cursor += len;
+            }
+            return out;
+        }
+
+        // 有声時間軸（無音を詰めた軸）で割り付け、実時間へ戻す。
+        double cursor = 0;
+        for (int i = 0; i < texts.size(); i++) {
+            double len = totalVoiced * weights[i] / weightSum;
+            double start = voicedToReal(clipped, cursor);
+            double end = voicedToReal(clipped, cursor + len);
+            if (end <= start) end = start + 0.2;
+            out.add(new LyricLine(texts.get(i),
+                    start + offsetSec, end + offsetSec));
+            cursor += len;
+        }
+        return out;
+    }
+
+    /** ブロブを無音ギャップ0.45秒未満でつないだ有声区間。 */
+    static List<double[]> voicedIntervals(List<PitchEdit.Blob> blobs,
+                                          double offsetSec) {
+        List<double[]> out = new ArrayList<>();
+        if (blobs == null) return out;
+        List<PitchEdit.Blob> sorted = new ArrayList<>(blobs);
+        sorted.sort((a, b) -> Double.compare(a.startTime, b.startTime));
+        for (PitchEdit.Blob b : sorted) {
+            if (b == null || b.muted) continue;
+            double a = b.startTime + b.timingShiftSec + offsetSec;
+            double e = b.endTime + b.timingShiftSec + offsetSec;
+            if (e <= a) continue;
+            if (!out.isEmpty() && a - out.get(out.size() - 1)[1] < 0.45) {
+                double[] last = out.get(out.size() - 1);
+                last[1] = Math.max(last[1], e);
+            } else {
+                out.add(new double[]{a, e});
+            }
+        }
+        return out;
+    }
+
+    /** PCMのRMS包絡から有声らしい区間を拾う（ブロブが無いとき用）。 */
+    static List<double[]> energyIntervals(short[] pcm, int sampleRate,
+                                          double offsetSec) {
+        List<double[]> out = new ArrayList<>();
+        int hop = Math.max(1, sampleRate / 20); // 50ms
+        int frames = pcm.length / hop;
+        if (frames == 0) return out;
+        double[] rms = new double[frames];
+        double max = 0;
+        for (int i = 0; i < frames; i++) {
+            double sum = 0;
+            int from = i * hop;
+            int to = Math.min(pcm.length, from + hop);
+            for (int k = from; k < to; k++) {
+                double v = pcm[k] / 32768.0;
+                sum += v * v;
+            }
+            rms[i] = Math.sqrt(sum / Math.max(1, to - from));
+            max = Math.max(max, rms[i]);
+        }
+        if (max <= 0) return out;
+        double gate = Math.max(0.004, max * 0.12);
+        int runStart = -1;
+        for (int i = 0; i <= frames; i++) {
+            boolean on = i < frames && rms[i] >= gate;
+            if (on && runStart < 0) runStart = i;
+            if (!on && runStart >= 0) {
+                double a = runStart * (double) hop / sampleRate + offsetSec;
+                double b = i * (double) hop / sampleRate + offsetSec;
+                if (b - a >= 0.15) {
+                    if (!out.isEmpty()
+                            && a - out.get(out.size() - 1)[1] < 0.45) {
+                        out.get(out.size() - 1)[1] = b;
+                    } else {
+                        out.add(new double[]{a, b});
+                    }
+                }
+                runStart = -1;
+            }
+        }
+        return out;
+    }
+
+    private static double voicedToReal(List<double[]> intervals,
+                                       double voicedT) {
+        double acc = 0;
+        for (double[] iv : intervals) {
+            double len = iv[1] - iv[0];
+            if (voicedT <= acc + len) return iv[0] + (voicedT - acc);
+            acc += len;
+        }
+        return intervals.get(intervals.size() - 1)[1];
+    }
+
+    /** timeSec に表示する行のindex（無ければ-1）。 */
+    public static int lineIndexAt(List<LyricLine> lines, double timeSec) {
+        if (lines == null) return -1;
+        for (int i = 0; i < lines.size(); i++) {
+            LyricLine l = lines.get(i);
+            if (timeSec >= l.startSec && timeSec < l.endSec) return i;
+        }
+        return -1;
+    }
+
+    /** カラオケ色変わりの進み具合 0..1。 */
+    public static double karaokeFraction(LyricLine line, double timeSec) {
+        if (line == null || line.endSec <= line.startSec) return 0;
+        double f = (timeSec - line.startSec) / (line.endSec - line.startSec);
+        return Math.max(0, Math.min(1, f));
+    }
+
+    // ------------------------------------------------------------- post text
+
+    /** 投稿文の雛形（曲名とタグのみ。本文は本人が書く）。 */
+    public static String postText(String title) {
+        String t = title == null ? "" : title.trim();
+        StringBuilder sb = new StringBuilder();
+        if (!t.isEmpty()) {
+            sb.append("『").append(t).append("』歌ってみた\n\n");
+        } else {
+            sb.append("歌ってみた\n\n");
+        }
+        sb.append("#歌ってみた #歌い手");
+        if (!t.isEmpty()) {
+            String tag = t.replaceAll("[\\s#＃]+", "");
+            if (!tag.isEmpty()) sb.append(" #").append(tag);
+        }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------- finish
+
+    public static final class FinishResult {
+        public boolean ok;
+        public String summary = "";
+        public int vocalIndex = -1;
+        public boolean pitchApplied;
+        public boolean harmonyAdded;
+        public String keyLabel = "";
+        /** 字幕推定に使う歌唱ブロブ（仕上げ前の解析）。 */
+        public List<PitchEdit.Blob> vocalBlobs = new ArrayList<>();
+        public double vocalOffsetSec;
+    }
+
+    /** 仕上げ前の状態。Undoで丸ごと戻す（上書きにしない）。 */
+    public static final class Snapshot {
+        final List<Mixer.Track> tracks = new ArrayList<>();
+        final Mixer.Master master = new Mixer.Master();
+        int selectedTrack;
+    }
+
+    public static Snapshot snapshot(List<Mixer.Track> tracks,
+                                    Mixer.Master master, int selectedTrack) {
+        Snapshot s = new Snapshot();
+        for (Mixer.Track t : tracks) s.tracks.add(copyTrack(t));
+        copyMaster(master, s.master);
+        s.selectedTrack = selectedTrack;
+        return s;
+    }
+
+    /** スナップショットを現在のリストへ戻す。戻り値は選択index。 */
+    public static int restore(Snapshot s, List<Mixer.Track> tracks,
+                              Mixer.Master master) {
+        if (s == null) return -1;
+        tracks.clear();
+        for (Mixer.Track t : s.tracks) tracks.add(copyTrack(t));
+        copyMaster(s.master, master);
+        return Math.max(-1, Math.min(s.selectedTrack, tracks.size() - 1));
+    }
+
+    static Mixer.Track copyTrack(Mixer.Track t) {
+        Mixer.Track c = new Mixer.Track(t.name,
+                t.pcm == null ? new short[0] : t.pcm.clone());
+        c.gainDb = t.gainDb;
+        c.pan = t.pan;
+        c.eqLowDb = t.eqLowDb;
+        c.eqMidDb = t.eqMidDb;
+        c.eqHighDb = t.eqHighDb;
+        c.comp = t.comp;
+        c.reverb = t.reverb;
+        c.mute = t.mute;
+        c.solo = t.solo;
+        c.offsetMs = t.offsetMs;
+        c.role = t.role;
+        c.deess = t.deess;
+        c.saturation = t.saturation;
+        c.doubler = t.doubler;
+        c.delay = t.delay;
+        c.automation = Automation.decode(Automation.encode(t.automation));
+        c.compRegions.addAll(Takes.decodeRegions(
+                Takes.encodeRegions(t.compRegions)));
+        for (Takes.Take take : t.takes) {
+            Takes.Take ct = new Takes.Take(take.name,
+                    take.pcm == null ? new short[0] : take.pcm.clone());
+            ct.file = take.file;
+            ct.pcmDirty = take.pcmDirty;
+            c.takes.add(ct);
+        }
+        c.file = t.file;
+        c.pcmDirty = true; // PCMが変わり得るので保存し直す
+        return c;
+    }
+
+    static void copyMaster(Mixer.Master from, Mixer.Master to) {
+        to.normalize = from.normalize;
+        to.fadeInSec = from.fadeInSec;
+        to.fadeOutSec = from.fadeOutSec;
+        to.glue = from.glue;
+        to.limiter = from.limiter;
+        to.loudness = from.loudness;
+        to.targetLufs = from.targetLufs;
+        to.eqLowDb = from.eqLowDb;
+        to.eqMidDb = from.eqMidDb;
+        to.eqHighDb = from.eqHighDb;
+    }
+
+    /** 歌唱トラックのindex（role=vocal優先、次にハモリ以外、無ければ-1）。 */
+    public static int vocalIndex(List<Mixer.Track> tracks) {
+        int fallback = -1;
+        for (int i = 0; i < tracks.size(); i++) {
+            Mixer.Track t = tracks.get(i);
+            if (t == null || t.pcm == null || t.pcm.length == 0) continue;
+            String role = TrackRole.normalize(t.role);
+            if (TrackRole.VOCAL.equals(role)) return i;
+            if (fallback < 0 && !TrackRole.HARMONY.equals(role)
+                    && !TrackRole.INSTRUMENT.equals(role)
+                    && !TrackRole.BASS.equals(role)
+                    && !TrackRole.DRUMS.equals(role)) {
+                fallback = i;
+            }
+        }
+        return fallback;
+    }
+
+    /**
+     * ワンタップ仕上げ。弱めピッチ補正（補正0.45・Flex-Tune強め）→
+     * 上下ハモリ生成（1レーンに合算）→おまかせミックス→
+     * -8.5 LUFS / TP -1.0 マスター。呼び出し側は事前に
+     * {@link #snapshot} を取り、Undo可能にすること。
+     * maxTracks を超える場合はハモリを足さない。
+     */
+    public static FinishResult finish(List<Mixer.Track> tracks,
+                                      Mixer.Master master,
+                                      int sampleRate,
+                                      boolean pitchOn, boolean harmonyOn,
+                                      int maxTracks) {
+        FinishResult r = new FinishResult();
+        int vi = vocalIndex(tracks);
+        r.vocalIndex = vi;
+        if (vi < 0) {
+            r.summary = "歌唱トラックがありません。先に録音してください";
+            return r;
+        }
+        Mixer.Track vocal = tracks.get(vi);
+        r.vocalOffsetSec = vocal.offsetMs / 1000.0;
+        short[] original = vocal.pcm.clone();
+
+        // キー検出は C major 仮解析のブロブから。
+        PitchEdit.Analysis probe = PitchEdit.analyze(
+                original, sampleRate, 0, MusicTheory.Scale.MAJOR);
+        MusicTheory.KeyResult key = MusicTheory.detectKey(probe.blobs);
+        int keyRoot = key == null ? 0 : key.keyRoot;
+        MusicTheory.Scale scale = key == null
+                ? MusicTheory.Scale.MAJOR : key.scale;
+        r.keyLabel = MusicTheory.NOTE_NAMES[((keyRoot % 12) + 12) % 12]
+                + (scale == MusicTheory.Scale.MINOR ? "m" : "");
+        PitchEdit.Analysis analysis = (keyRoot == 0
+                && scale == MusicTheory.Scale.MAJOR) ? probe
+                : PitchEdit.analyze(original, sampleRate, keyRoot, scale);
+        r.vocalBlobs = new ArrayList<>();
+        for (PitchEdit.Blob b : analysis.blobs) r.vocalBlobs.add(b.copy());
+
+        List<String> done = new ArrayList<>();
+        if (pitchOn && !analysis.blobs.isEmpty()) {
+            vocal.pcm = PitchEdit.synthesize(original, analysis,
+                    analysis.blobs, 0.45, 80, 0.7);
+            vocal.pcmDirty = true;
+            r.pitchApplied = true;
+            done.add("ピッチ補正（弱め）");
+        }
+
+        boolean hasHarmony = false;
+        for (Mixer.Track t : tracks) {
+            if (TrackRole.HARMONY.equals(TrackRole.normalize(t.role))) {
+                hasHarmony = true;
+                break;
+            }
+        }
+        if (harmonyOn && !hasHarmony && !analysis.blobs.isEmpty()
+                && tracks.size() < maxTracks) {
+            List<Harmony.Voice> voices = Harmony.preset("sandwich");
+            int len = original.length;
+            float[] sum = new float[len];
+            for (Harmony.Voice voice : voices) {
+                List<PitchEdit.Blob> blobs = Harmony.voiceBlobs(
+                        analysis, voice, keyRoot, scale, null);
+                short[] rendered = PitchEdit.synthesize(
+                        original, analysis, blobs, 1.0, 25);
+                double g = Mixer.dbToGain(voice.volumeDb + 4);
+                int delay = voice.delayMs * sampleRate / 1000;
+                for (int n = 0; n < rendered.length && n + delay < len; n++) {
+                    sum[n + delay] += rendered[n] / 32768f * (float) g;
+                }
+            }
+            short[] harmonyPcm = new short[len];
+            for (int i = 0; i < len; i++) {
+                double v = Math.max(-1, Math.min(1, sum[i]));
+                harmonyPcm[i] = (short) Math.round(v * 32767);
+            }
+            Mixer.Track harmony = new Mixer.Track(
+                    vocal.name + " ハモリ上下", harmonyPcm);
+            harmony.role = TrackRole.HARMONY;
+            harmony.reverb = 0.3;
+            harmony.offsetMs = vocal.offsetMs;
+            harmony.pcmDirty = true;
+            tracks.add(harmony);
+            r.harmonyAdded = true;
+            done.add("ハモリ上下");
+        }
+
+        AutoMix.Result mix = AutoMix.apply(tracks, master);
+        if (mix != null) done.add("おまかせミックス");
+        master.targetLufs = -8.5;
+        master.loudness = true;
+        master.limiter = true;
+        if (master.glue <= 0) master.glue = 0.5;
+        done.add("マスター -8.5 LUFS");
+
+        if (harmonyOn && !r.harmonyAdded) {
+            done.add(hasHarmony ? "ハモリは既存を使用"
+                    : "ハモリはレーン上限のため省略");
+        }
+        r.ok = true;
+        r.summary = String.join(" → ", done)
+                + "（キー推定 " + r.keyLabel + "）";
+        return r;
+    }
+
+    // ------------------------------------------------------------- motion
+
+    /**
+     * 歌唱音量の包絡（30fps）。0..1に正規化し、平滑化済み。
+     * 口パクと揺れはこの包絡だけから作る（無音では動かない）。
+     */
+    public static float[] envelope(short[] pcm, int sampleRate, int fps) {
+        if (pcm == null || pcm.length == 0 || sampleRate <= 0 || fps <= 0) {
+            return new float[0];
+        }
+        int hop = Math.max(1, sampleRate / fps);
+        int frames = Math.max(1, (pcm.length + hop - 1) / hop);
+        float[] raw = new float[frames];
+        for (int i = 0; i < frames; i++) {
+            int from = i * hop;
+            int to = Math.min(pcm.length, from + hop);
+            double sum = 0;
+            for (int k = from; k < to; k++) {
+                double v = pcm[k] / 32768.0;
+                sum += v * v;
+            }
+            raw[i] = (float) Math.sqrt(sum / Math.max(1, to - from));
+        }
+        // 95パーセンタイルで正規化（外れ値のピークに引っ張られない）。
+        float[] sorted = raw.clone();
+        java.util.Arrays.sort(sorted);
+        float ref = sorted[Math.min(sorted.length - 1,
+                (int) (sorted.length * 0.95))];
+        if (ref <= 0) return new float[frames];
+        float[] out = new float[frames];
+        float prev = 0;
+        for (int i = 0; i < frames; i++) {
+            float v = Math.min(1f, raw[i] / ref);
+            // 立ち上がり速く、減衰は少し遅く（口の開閉らしく）。
+            float alpha = v > prev ? 0.65f : 0.30f;
+            prev = prev + (v - prev) * alpha;
+            out[i] = prev < 0.04f ? 0f : prev;
+        }
+        return out;
+    }
+
+    public static float envelopeAt(float[] envelope, int fps,
+                                   double timeSec, double offsetSec) {
+        if (envelope == null || envelope.length == 0) return 0f;
+        int idx = (int) Math.floor((timeSec - offsetSec) * fps);
+        if (idx < 0 || idx >= envelope.length) return 0f;
+        return envelope[idx];
+    }
+
+    /** 立ち絵モーション。すべて音量包絡由来（無意味な動きなし）。 */
+    public static final class Motion {
+        public double scale = 1;      // 拡縮
+        public double dxFrac;         // 横ずれ（画面幅比）
+        public double dyFrac;         // 縦ずれ（画面高比、下が正）
+        public double rotationDeg;
+        public double mouth;          // 0閉 .. 1開
+    }
+
+    /**
+     * timeSec のモーション。level=その瞬間の包絡、onset=直近の
+     * 立ち上がり（ビート感の跳ね）。lipSync/sway のON/OFFで分ける。
+     */
+    public static Motion motionAt(float[] envelope, int fps,
+                                  double timeSec, double offsetSec,
+                                  boolean lipSyncOn, boolean swayOn) {
+        Motion m = new Motion();
+        float level = envelopeAt(envelope, fps, timeSec, offsetSec);
+        float before = envelopeAt(envelope, fps, timeSec - 0.09, offsetSec);
+        double onset = Math.max(0, level - before);
+        if (lipSyncOn) {
+            m.mouth = level;
+            // 口パクの微振動・拡縮は音量に比例する分だけ。
+            m.scale = 1.0 + level * 0.018;
+            m.dyFrac = -level * 0.004;
+        }
+        if (swayOn) {
+            // 歌っている間だけ、オンセットで軽く跳ねて横に揺れる。
+            m.dyFrac += -onset * 0.012;
+            m.scale *= 1.0 + onset * 0.02;
+            double phase = timeSec * 2.2;
+            m.dxFrac = Math.sin(phase) * 0.006 * level;
+            m.rotationDeg = Math.sin(phase + 0.6) * 1.1 * level;
+        }
+        return m;
+    }
+
+    /** 口差分のindex（0=閉）。差分枚数に応じて開き具合で切替。 */
+    public static int mouthIndex(double mouth, int variantCount) {
+        if (variantCount <= 1) return 0;
+        double v = Math.max(0, Math.min(1, mouth));
+        return Math.min(variantCount - 1,
+                (int) Math.round(v * (variantCount - 1)));
+    }
+
+    // ------------------------------------------------------------- geometry
+
+    /**
+     * 立ち絵の配置矩形（画面比 0..1 の {left, top, right, bottom}）。
+     * 画像アスペクトを保ち、位置と大きさで置く。下寄せは画面下端に
+     * 接する（字幕と重ならないよう呼び出し側で下余白を引く）。
+     */
+    public static double[] characterRect(String position, double scale,
+                                         double imageAspect,
+                                         double frameAspect) {
+        double s = Math.max(0.4, Math.min(1.6, scale));
+        double imgA = imageAspect > 0 ? imageAspect : 0.6;
+        // 標準の高さ: 縦画面で画面高の62%、横画面で88%。
+        double baseH = frameAspect < 0.8 ? 0.78 : frameAspect > 1.2 ? 0.78 : 0.82;
+        double h = Math.min(0.98, baseH * s);
+        double w = h * imgA / Math.max(0.2, frameAspect);
+        if (w > 0.96) {
+            w = 0.96;
+            h = w * frameAspect / imgA;
+        }
+        double cx = 0.5;
+        double bottom = 0.97;
+        switch (position == null ? "center" : position) {
+            case "left": cx = 0.30; break;
+            case "right": cx = 0.70; break;
+            case "bottom": bottom = 1.0; break;
+            default: break;
+        }
+        double left = Math.max(0.01, Math.min(0.99 - w, cx - w / 2));
+        double top = Math.max(0.01, bottom - h);
+        return new double[]{left, top, left + w, top + h};
+    }
+
+    public static String describeStep(int step) {
+        int s = Math.max(0, Math.min(STEP_LABELS.length - 1, step));
+        return String.format(Locale.US, "%d/%d %s",
+                s + 1, STEP_LABELS.length, STEP_LABELS[s]);
+    }
+}

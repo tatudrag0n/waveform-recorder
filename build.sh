@@ -58,7 +58,7 @@ fi
 
 # --- Verify signer fingerprint -------------------------------------------------
 APK=app/build/outputs/apk/release/app-release.apk
-if [ -z "${ANDROID_HOME:-}" ] && [ -f local.properties ]; then
+if [ ! -d "${ANDROID_HOME:-}/build-tools" ] && [ -f local.properties ]; then
   ANDROID_HOME="$(sed -n 's/^sdk\.dir=//p' local.properties | head -1)"
 fi
 APKSIGNER="$(ls "${ANDROID_HOME:-}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"

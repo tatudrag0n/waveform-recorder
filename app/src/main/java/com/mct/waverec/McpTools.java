@@ -131,11 +131,13 @@ public final class McpTools {
                 schema("\"zipBase64\":{\"type\":\"string\"}",
                         "\"zipBase64\"")));
         tools.add(new McpServer.Tool("render_video",
-                "Render the waveform video (Movies/utAIte). style "
-                + "waveform|tracks, aspect 9:16|1:1|16:9, format "
+                "Render the utaite video (Movies/utAIte) with the "
+                + "project lyrics/character. style character|waveform|"
+                + "tracks|karaoke|lyrics|jacket, aspect 9:16|1:1|16:9, "
+                + "format "
                 + "mp4|webm. Returns the saved location. Rendering a "
                 + "long song takes a while.",
-                schema("\"style\":{\"type\":\"string\",\"enum\":[\"waveform\",\"tracks\"]}"
+                schema("\"style\":{\"type\":\"string\",\"enum\":[\"character\",\"waveform\",\"tracks\",\"karaoke\",\"lyrics\",\"jacket\"]}"
                         + ",\"aspect\":{\"type\":\"string\",\"enum\":[\"9:16\",\"1:1\",\"16:9\"]}"
                         + ",\"format\":{\"type\":\"string\",\"enum\":[\"mp4\",\"webm\"]}",
                         "")));

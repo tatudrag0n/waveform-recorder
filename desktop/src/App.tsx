@@ -11,7 +11,11 @@ import {
 } from "./app/model";
 import { countIn, levelDb, micErrorMessage, startCapture, tunerReading, type RecSession } from "./app/recorder";
 import { applyTheme, initialTheme, type ThemeDef } from "./app/themes";
-import { renderVideo } from "./app/video";
+import { renderThumbnail, renderVideo } from "./app/video";
+import {
+  normalizeUtaite, runFinish, safeFileBase, type UtaiteState, type UtaiteStep,
+} from "./app/utaite";
+import { UtaitePanel } from "./components/UtaitePanel";
 import { LcdWave } from "./components/LcdWave";
 import { LaneRow } from "./components/LaneRow";
 import { ExportPanel, ProjectPanel, SettingsPanel, TrackPanel } from "./components/panels";
@@ -58,6 +62,10 @@ export default function App() {
   const [relayStatus, setRelayStatus] = useState<RelayStatus>({ state: "off" });
   const [saved, setSaved] = useState<{ id: string; name: string; updatedAt: number }[]>([]);
   const [meter, setMeter] = useState<{ db: number; note: string }>({ db: -60, note: "" });
+  const [utaiteOpen, setUtaiteOpen] = useState(false);
+  const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
+  const lastVideoRef = useRef<{ bytes: Uint8Array; ext: string; mime: string; key: string } | null>(null);
+  const thumbnailRef = useRef<Uint8Array | null>(null);
 
   const projectRef = useRef(project); projectRef.current = project;
   const undoRef = useRef<AppProject[]>([]);
@@ -122,6 +130,28 @@ export default function App() {
           setSelectedId(auto.project.tracks[0]?.id ?? null);
           notify("自動保存から復元しました");
         }
+      }
+      if (hash.has("utaite")) {
+        const step = Math.max(1, Math.min(5, Number(hash.get("utaite")) || 1)) as UtaiteStep;
+        setTimeout(() => {
+          const cur = projectRef.current;
+          const base = normalizeUtaite(cur.utaite, cur.name);
+          const next: AppProject = {
+            ...cur,
+            utaite: {
+              ...base, step,
+              title: !base.title || base.title === cur.name ? "歓喜の歌" : base.title,
+              lyrics: base.lyrics || "晴れたる青空\n漂う雲よ\n小鳥は歌えり\n林に森に\n心はほがらか\n喜び満ちて\n見交わす我らの\n明るき笑顔",
+              finished: step >= 4 ? true : base.finished,
+              videoStyle: (hash.get("style") as UtaiteState["videoStyle"]) || base.videoStyle,
+              aspect: (hash.get("aspect") as UtaiteState["aspect"]) || base.aspect,
+              character: { ...base.character, imageDataUrl: base.character.imageDataUrl ?? demoCharacterDataUrl() },
+            },
+          };
+          projectRef.current = next;
+          setProject(next);
+          setUtaiteOpen(true);
+        }, 90);
       }
       const tab = hash.get("panel") as PanelTab | null;
       if (tab) { setPanel(tab); setPanelOpen(true); }
@@ -282,16 +312,20 @@ export default function App() {
     notify(`「${lane.name}」を削除しました（Ctrl+Zで戻せます）`);
   };
 
-  const importAudioFile = useCallback(async (file: File) => {
+  const importAudioFile = useCallback(async (file: File, asAccompaniment = false) => {
     try {
       const ctx = audioCtxRef.current ?? new AudioContext({ sampleRate: 48000 });
       audioCtxRef.current = ctx;
       const buf = await ctx.decodeAudioData(await file.arrayBuffer());
       const channels = Array.from({ length: buf.numberOfChannels }, (_, c) =>
         new Float32Array(buf.getChannelData(c)));
-      const role = guessTrackRole(file.name);
+      const guessed = guessTrackRole(file.name);
+      const role = asAccompaniment && guessed === "vocal" ? "instrument" as const : guessed;
       const p = projectRef.current;
-      const empty = p.tracks.find((t) => !laneClip(t));
+      // 伴奏取り込みでは歌唱レーン（空のボーカル）を潰さない。
+      const empty = asAccompaniment
+        ? p.tracks.find((t) => !laneClip(t) && t.role !== "vocal")
+        : p.tracks.find((t) => !laneClip(t));
       const name = file.name.replace(/\.[^.]+$/, "");
       if (empty) {
         const lane: Lane = {
@@ -303,7 +337,14 @@ export default function App() {
       } else if (p.tracks.length < MAX_TRACKS) {
         const lane = newLane(name, role);
         lane.clips = [clipFromChannels(name, channels, buf.sampleRate, 0)];
-        update({ ...p, tracks: [...p.tracks, lane] }, "伴奏取り込み");
+        let tracks = [...p.tracks, lane];
+        // 歌唱レーンが無ければ録音用に用意する（上限内）。
+        if (asAccompaniment && !tracks.some((t) => t.role === "vocal") && tracks.length < MAX_TRACKS) {
+          const vocalLane = newLane("ボーカル", "vocal");
+          vocalLane.armed = true;
+          tracks = [...tracks, vocalLane];
+        }
+        update({ ...p, tracks }, "伴奏取り込み");
         setSelectedId(lane.id);
       } else { notify(`トラック上限（${MAX_TRACKS}本）のため取り込めません`); return; }
       notify(`「${file.name}」を取り込みました`);
@@ -388,6 +429,7 @@ export default function App() {
       } else {
         const video = await renderVideo(p, {
           style: opts.videoStyle, aspect: opts.aspect,
+          state: normalizeUtaite(p.utaite, p.name),
           onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
         });
         notify(`保存しました: ${await saveBytes(video.bytes, `${p.name}.${video.ext}`, video.mime)}`);
@@ -439,6 +481,138 @@ export default function App() {
     } catch (e) { notify(`開けませんでした: ${e instanceof Error ? e.message : e}`); }
   };
 
+  /* ---- 歌ってみたフロー ---- */
+  const utaiteState = normalizeUtaite(project.utaite, project.name);
+  const patchUtaite = useCallback((patch: Partial<UtaiteState>) => {
+    const p = projectRef.current;
+    const next: AppProject = {
+      ...p,
+      name: patch.title?.trim() ? patch.title.trim() : p.name,
+      utaite: { ...normalizeUtaite(p.utaite, p.name), ...patch },
+    };
+    projectRef.current = next;
+    setProject(next);
+  }, []);
+
+  const utaiteRecord = useCallback(async () => {
+    if (!recordingRef.current) {
+      // 歌唱レーンを確保してアームする。
+      const p = projectRef.current;
+      let tracks = p.tracks;
+      let vocalLane = tracks.find((t) => t.role === "vocal");
+      if (!vocalLane && tracks.length < MAX_TRACKS) {
+        vocalLane = newLane("ボーカル", "vocal");
+        tracks = [...tracks, vocalLane];
+      }
+      if (vocalLane) {
+        const next: AppProject = {
+          ...p,
+          tracks: tracks.map((t) => ({ ...t, armed: t.id === vocalLane!.id })),
+        };
+        projectRef.current = next;
+        setProject(next);
+        setSelectedId(vocalLane.id);
+      }
+    }
+    await toggleRecord();
+  }, [toggleRecord]);
+
+  const utaiteFinish = useCallback(() => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite, p.name);
+    setBusy("仕上げ中…（ピッチ補正→ハモリ→ミックス→マスター）");
+    // 解析・ハモリ生成で一瞬固まるため、表示を出してから実行する。
+    setTimeout(() => {
+      try {
+        const result = runFinish(p, {
+          harmonyUpper: state.harmonyUpper, harmonyLower: state.harmonyLower,
+        });
+        const next: AppProject = {
+          ...result.project,
+          utaite: { ...state, finished: true, finishSummary: result.summary },
+        };
+        update(next, "仕上げ");
+        projectRef.current = next;
+        notify(result.summary);
+        startPlayback(0);
+      } catch (e) {
+        notify(`仕上げできませんでした: ${e instanceof Error ? e.message : e}`);
+      } finally { setBusy(null); }
+    }, 30);
+  }, [notify, startPlayback, update]);
+
+  const videoKeyOf = (state: UtaiteState) =>
+    `${state.videoStyle}|${state.aspect}|${state.title}|${state.lyrics.length}|${state.lyricOffsetSec}`;
+
+  const utaiteExportVideo = useCallback(async () => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite, p.name);
+    setBusy("動画レンダリング中 0%（実時間）");
+    try {
+      const video = await renderVideo(p, {
+        state,
+        onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+      });
+      lastVideoRef.current = { ...video, key: videoKeyOf(state) };
+      notify(`保存しました: ${await saveBytes(video.bytes, `${safeFileBase(state.title || p.name)}.${video.ext}`, video.mime)}`);
+    } catch (e) {
+      notify(`動画書き出し失敗: ${e instanceof Error ? e.message : e}`);
+    } finally { setBusy(null); }
+  }, [notify]);
+
+  const utaiteMakeThumbnail = useCallback(async () => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite, p.name);
+    try {
+      const thumb = await renderThumbnail(p, state);
+      thumbnailRef.current = thumb.bytes;
+      setThumbnailUrl(thumb.dataUrl);
+    } catch (e) {
+      notify(`サムネイル生成失敗: ${e instanceof Error ? e.message : e}`);
+    }
+  }, [notify]);
+
+  const utaiteSaveThumbnail = useCallback(async () => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite, p.name);
+    try {
+      if (!thumbnailRef.current) await utaiteMakeThumbnail();
+      if (!thumbnailRef.current) return;
+      notify(`保存しました: ${await saveBytes(thumbnailRef.current, `${safeFileBase(state.title || p.name)}-thumbnail.png`, "image/png")}`);
+    } catch (e) {
+      notify(`保存失敗: ${e instanceof Error ? e.message : e}`);
+    }
+  }, [notify, utaiteMakeThumbnail]);
+
+  const utaiteSavePostSet = useCallback(async (postText: string) => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite, p.name);
+    const base = safeFileBase(state.title || p.name);
+    setBusy("投稿セットを作成中…");
+    try {
+      let video = lastVideoRef.current;
+      if (!video || video.key !== videoKeyOf(state)) {
+        const rendered = await renderVideo(p, {
+          state,
+          onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+        });
+        video = { ...rendered, key: videoKeyOf(state) };
+        lastVideoRef.current = video;
+      }
+      const thumb = await renderThumbnail(p, state);
+      thumbnailRef.current = thumb.bytes;
+      setThumbnailUrl(thumb.dataUrl);
+      const zip = writeZip([
+        { name: `${base}.${video.ext}`, data: video.bytes },
+        { name: `${base}-thumbnail.png`, data: thumb.bytes },
+        { name: "投稿文.txt", data: new TextEncoder().encode(postText) },
+      ]);
+      notify(`保存しました: ${await saveBytes(zip, `${base}-投稿セット.zip`, "application/zip")}`);
+    } catch (e) {
+      notify(`投稿セット保存失敗: ${e instanceof Error ? e.message : e}`);
+    } finally { setBusy(null); }
+  }, [notify]);
+
   /* ---- MCP relay ---- */
   const mcpHost = useMemo<McpHost>(() => ({
     getProject: () => projectRef.current,
@@ -473,7 +647,7 @@ export default function App() {
       else if (e.key === "Delete" && selectedLane) deleteLane(selectedLane);
       else if (e.key === "Home") { stopPlayback(); setPlayhead(0); }
       else if (e.key === "?") setHelp((h) => !h);
-      else if (e.key === "Escape") { setHelp(false); setPitchLaneId(null); }
+      else if (e.key === "Escape") { setHelp(false); setPitchLaneId(null); setUtaiteOpen(false); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -537,6 +711,10 @@ export default function App() {
             onChange={(e) => update({ ...project, bpm: Math.max(40, Math.min(240, Number(e.target.value) || 120)) })} />
         </div>
         <span className="spacer" />
+        <Key variant="accent-on" onClick={() => setUtaiteOpen(true)}
+          title="伴奏→録音→仕上げ→動画→投稿まで一気通貫">
+          歌ってみたを作る
+        </Key>
         {([["track", "トラック調整"], ["export", "書き出し"], ["project", "プロジェクト"], ["settings", "設定"]] as [PanelTab, string][])
           .map(([tab, label]) => (
             <Key key={tab} variant={panelOpen && panel === tab ? "accent-on" : ""}
@@ -691,6 +869,37 @@ export default function App() {
         <span className="status-line" role="status">{busy ?? status}</span>
       </footer>
 
+      {utaiteOpen && (
+        <UtaitePanel
+          project={project}
+          state={utaiteState}
+          onState={patchUtaite}
+          onClose={() => setUtaiteOpen(false)}
+          playing={playing}
+          recording={recording}
+          countBeat={countBeat}
+          playhead={playhead}
+          duration={duration}
+          busy={busy}
+          status={status}
+          thumbnailUrl={thumbnailUrl}
+          onImportAccompaniment={(f) => void importAudioFile(f, true)}
+          onTogglePlay={togglePlay}
+          onToggleRecord={() => void utaiteRecord()}
+          onFinish={utaiteFinish}
+          onUndo={undo}
+          onAdoptTake={(laneId, takeId) => {
+            const lane = projectRef.current.tracks.find((t) => t.id === laneId);
+            if (lane) adoptTake(lane, takeId);
+          }}
+          onExportVideo={() => void utaiteExportVideo()}
+          onMakeThumbnail={() => void utaiteMakeThumbnail()}
+          onSaveThumbnail={() => void utaiteSaveThumbnail()}
+          onSavePostSet={(text) => void utaiteSavePostSet(text)}
+          notify={notify}
+        />
+      )}
+
       {pitchLane && (
         <PitchEditor lane={pitchLane}
           guideLane={project.tracks.find((t) => t.id !== pitchLane.id && laneClip(t)) ?? null}
@@ -716,6 +925,7 @@ export default function App() {
               <tr><td>LCDドラッグ</td><td>範囲選択（パンチイン / ループ / コンピング用）</td></tr>
               <tr><td>LCD黄ハンドル</td><td>選択トラックのトリム</td></tr>
               <tr><td>ファイルドロップ</td><td>伴奏取り込み / 受け渡しzip読み込み</td></tr>
+              <tr><td>歌ってみたを作る</td><td>伴奏→録音→仕上げ→動画→投稿の一気通貫フロー（立ち絵・字幕・投稿セット付き）</td></tr>
             </tbody></table>
             <p className="note" style={{ marginTop: 10 }}>
               録音はカウントイン後に始まります。範囲を選んでから録音するとパンチイン、
@@ -730,4 +940,40 @@ export default function App() {
       )}
     </div>
   );
+}
+
+/** デモ表示用の合成立ち絵（#demo&utaite のスクショ確認用。通常利用では使わない）。 */
+function demoCharacterDataUrl(): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = 480; canvas.height = 720;
+  const g = canvas.getContext("2d")!;
+  g.clearRect(0, 0, 480, 720);
+  // 体（紫のパーカー）
+  g.fillStyle = "#6D28D9";
+  g.beginPath();
+  g.moveTo(120, 720); g.quadraticCurveTo(110, 430, 190, 380);
+  g.lineTo(290, 380); g.quadraticCurveTo(370, 430, 360, 720);
+  g.closePath(); g.fill();
+  g.fillStyle = "#4C1D95";
+  g.fillRect(228, 400, 24, 320);
+  // 顔
+  g.fillStyle = "#F6D7C3";
+  g.beginPath(); g.arc(240, 260, 105, 0, Math.PI * 2); g.fill();
+  // 髪
+  g.fillStyle = "#26262C";
+  g.beginPath(); g.arc(240, 225, 112, Math.PI * 0.95, Math.PI * 2.05); g.fill();
+  g.fillRect(128, 210, 34, 190); g.fillRect(318, 210, 34, 190);
+  // 目・口
+  g.fillStyle = "#1B1B1F";
+  g.beginPath(); g.arc(200, 270, 10, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc(280, 270, 10, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.ellipse(240, 322, 16, 22, 0, 0, Math.PI * 2); g.fill();
+  // マイク
+  g.strokeStyle = "#3A3A42"; g.lineWidth = 14;
+  g.beginPath(); g.moveTo(360, 640); g.lineTo(310, 400); g.stroke();
+  g.fillStyle = "#3A3A42";
+  g.beginPath(); g.arc(305, 375, 34, 0, Math.PI * 2); g.fill();
+  g.fillStyle = "#A78BFA";
+  g.beginPath(); g.arc(305, 375, 34, Math.PI, Math.PI * 2); g.fill();
+  return canvas.toDataURL("image/png");
 }

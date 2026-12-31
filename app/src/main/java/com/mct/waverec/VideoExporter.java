@@ -117,6 +117,36 @@ public final class VideoExporter {
                               java.util.List<Lane> lanes,
                               ProgressListener progress, AtomicBoolean cancelled)
             throws Exception {
+        exportScene(stereoInterleaved, sampleRate, startFrame, endFrame,
+                title, width, height, outFile, theme, format, bgEffect,
+                style, lanes, null, progress, cancelled);
+    }
+
+    /** 歌ってみた6スタイル描画（VideoScene）での書き出し。 */
+    public static void export(short[] stereoInterleaved, int sampleRate,
+                              int startFrame, int endFrame,
+                              int width, int height, File outFile,
+                              Formats.VideoFormatInfo format,
+                              VideoScene.Scene scene,
+                              ProgressListener progress, AtomicBoolean cancelled)
+            throws Exception {
+        exportScene(stereoInterleaved, sampleRate, startFrame, endFrame,
+                scene.title, width, height, outFile, scene.theme, format,
+                scene.bgEffect,
+                UtaiteFlow.STYLE_TRACKS.equals(scene.styleId)
+                        ? Style.TRACKS : Style.WAVEFORM,
+                scene.lanes, scene, progress, cancelled);
+    }
+
+    private static void exportScene(short[] stereoInterleaved, int sampleRate,
+                              int startFrame, int endFrame,
+                              String title, int width, int height, File outFile,
+                              Themes.Theme theme, Formats.VideoFormatInfo format,
+                              boolean bgEffect, Style style,
+                              java.util.List<Lane> lanes,
+                              VideoScene.Scene scene,
+                              ProgressListener progress, AtomicBoolean cancelled)
+            throws Exception {
         int availFrames = stereoInterleaved == null ? 0 : stereoInterleaved.length / 2;
         startFrame = WaveMath.clamp(startFrame, 0, availFrames);
         endFrame = WaveMath.clamp(endFrame, startFrame, availFrames);
@@ -134,7 +164,7 @@ public final class VideoExporter {
         try {
             encodeVideo(stereoInterleaved, startFrame, endFrame, durationSec, title,
                     width, height, videoTmp, theme, format, bgEffect,
-                    style, lanes, startFrame / (double) sampleRate,
+                    style, lanes, scene, startFrame / (double) sampleRate,
                     progress, cancelled);
             checkCancelled(cancelled);
             encodeAudio(stereoInterleaved, sampleRate, startFrame, endFrame,
@@ -168,7 +198,8 @@ public final class VideoExporter {
                                     int width, int height, File outFile,
                                     Themes.Theme theme, Formats.VideoFormatInfo format,
                                     boolean bgEffect, Style style,
-                                    java.util.List<Lane> lanes, double trimStartSec,
+                                    java.util.List<Lane> lanes,
+                                    VideoScene.Scene scene, double trimStartSec,
                                     ProgressListener progress, AtomicBoolean cancelled)
             throws Exception {
         int barCount = width > height ? 96 : 72;
@@ -213,7 +244,13 @@ public final class VideoExporter {
                 checkCancelled(cancelled);
                 float frac = WaveMath.frameProgress(i, frameCount);
                 double elapsed = durationSec * frac;
-                if (style == Style.TRACKS && lanes != null && !lanes.isEmpty()) {
+                if (scene != null) {
+                    if (scene.peaks == null || scene.peaks.length == 0) {
+                        scene.peaks = peaks;
+                    }
+                    VideoScene.draw(bitmap, scene, trimStartSec + elapsed,
+                            trimStartSec + durationSec, false);
+                } else if (style == Style.TRACKS && lanes != null && !lanes.isEmpty()) {
                     drawTracksFrame(bitmap, lanes, trimStartSec + elapsed,
                             elapsed, durationSec, title, width, height, theme);
                 } else {

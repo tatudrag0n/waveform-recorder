@@ -68,6 +68,25 @@ public final class ProjectStore {
         public double masterEqHighDb = 0;
         public double bpm = 120;
         public String videoStyle = "waveform";
+        // 歌ってみたフロー (v2.13.0): step/lyrics/style/character.
+        public int flowStep = 0;
+        public String flowLyrics = "";
+        public boolean flowPitchOn = true;
+        public boolean flowHarmonyOn = true;
+        public boolean flowFinished = false;
+        public String flowBgMode = "theme";
+        public String flowBgImageFile = "";
+        public double flowSubtitleOffsetSec = 0;
+        public boolean flowCharacterOn = true;
+        public String flowCharacterFile = "";
+        public final List<String> flowMouthFiles = new ArrayList<>();
+        public String flowCharacterMask = "none";
+        public String flowCharacterPosition = "center";
+        public double flowCharacterScale = 1.0;
+        public boolean flowCharacterShadow = true;
+        public boolean flowCharacterOutline = false;
+        public boolean flowLipSyncOn = true;
+        public boolean flowSwayOn = true;
         public final List<TrackData> tracks = new ArrayList<>();
 
         /** Timeline length in frames (longest track end), for the library list. */
@@ -194,6 +213,29 @@ public final class ProjectStore {
         field(sb, "masterEqHighDb", d.masterEqHighDb, false);
         field(sb, "bpm", d.bpm, false);
         field(sb, "videoStyle", d.videoStyle, false);
+        field(sb, "flowStep", d.flowStep, false);
+        field(sb, "flowLyrics", d.flowLyrics, false);
+        field(sb, "flowPitchOn", d.flowPitchOn, false);
+        field(sb, "flowHarmonyOn", d.flowHarmonyOn, false);
+        field(sb, "flowFinished", d.flowFinished, false);
+        field(sb, "flowBgMode", d.flowBgMode, false);
+        field(sb, "flowBgImageFile", d.flowBgImageFile, false);
+        field(sb, "flowSubtitleOffsetSec", d.flowSubtitleOffsetSec, false);
+        field(sb, "flowCharacterOn", d.flowCharacterOn, false);
+        field(sb, "flowCharacterFile", d.flowCharacterFile, false);
+        sb.append(",\n  \"flowMouthFiles\": [");
+        for (int i = 0; i < d.flowMouthFiles.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(quote(d.flowMouthFiles.get(i)));
+        }
+        sb.append("]");
+        field(sb, "flowCharacterMask", d.flowCharacterMask, false);
+        field(sb, "flowCharacterPosition", d.flowCharacterPosition, false);
+        field(sb, "flowCharacterScale", d.flowCharacterScale, false);
+        field(sb, "flowCharacterShadow", d.flowCharacterShadow, false);
+        field(sb, "flowCharacterOutline", d.flowCharacterOutline, false);
+        field(sb, "flowLipSyncOn", d.flowLipSyncOn, false);
+        field(sb, "flowSwayOn", d.flowSwayOn, false);
         sb.append(",\n  \"tracks\": [");
         for (int i = 0; i < d.tracks.size(); i++) {
             TrackData t = d.tracks.get(i);
@@ -330,6 +372,37 @@ public final class ProjectStore {
         d.masterEqHighDb = clampDbl(dbl(m, "masterEqHighDb", 0), -12, 12);
         d.bpm = clampDbl(dbl(m, "bpm", 120), 20, 400);
         d.videoStyle = str(m, "videoStyle", "waveform");
+        d.flowStep = clampInt((int) lng(m, "flowStep", 0), 0, 4);
+        d.flowLyrics = str(m, "flowLyrics", "");
+        d.flowPitchOn = bool(m, "flowPitchOn", true);
+        d.flowHarmonyOn = bool(m, "flowHarmonyOn", true);
+        d.flowFinished = bool(m, "flowFinished", false);
+        d.flowBgMode = str(m, "flowBgMode", "theme");
+        d.flowBgImageFile = sanitizeFileName(str(m, "flowBgImageFile", ""));
+        d.flowSubtitleOffsetSec = clampDbl(
+                dbl(m, "flowSubtitleOffsetSec", 0), -10, 10);
+        d.flowCharacterOn = bool(m, "flowCharacterOn", true);
+        d.flowCharacterFile = sanitizeFileName(
+                str(m, "flowCharacterFile", ""));
+        Object mouthFiles = m.get("flowMouthFiles");
+        if (mouthFiles instanceof List) {
+            for (Object fo : (List<?>) mouthFiles) {
+                if (fo instanceof String) {
+                    String f = sanitizeFileName((String) fo);
+                    if (!f.isEmpty() && d.flowMouthFiles.size() < 4) {
+                        d.flowMouthFiles.add(f);
+                    }
+                }
+            }
+        }
+        d.flowCharacterMask = str(m, "flowCharacterMask", "none");
+        d.flowCharacterPosition = str(m, "flowCharacterPosition", "center");
+        d.flowCharacterScale = clampDbl(
+                dbl(m, "flowCharacterScale", 1.0), 0.4, 1.6);
+        d.flowCharacterShadow = bool(m, "flowCharacterShadow", true);
+        d.flowCharacterOutline = bool(m, "flowCharacterOutline", false);
+        d.flowLipSyncOn = bool(m, "flowLipSyncOn", true);
+        d.flowSwayOn = bool(m, "flowSwayOn", true);
         Object tracks = m.get("tracks");
         if (tracks instanceof List) {
             for (Object o : (List<?>) tracks) {
@@ -558,6 +631,17 @@ public final class ProjectStore {
                         copyFile(takeFrom, new File(dst, takeFile));
                     }
                 }
+            }
+            for (String img : new String[]{data.flowBgImageFile,
+                    data.flowCharacterFile}) {
+                if (img != null && !img.isEmpty()) {
+                    File from = new File(src, img);
+                    if (from.isFile()) copyFile(from, new File(dst, img));
+                }
+            }
+            for (String img : data.flowMouthFiles) {
+                File from = new File(src, img);
+                if (from.isFile()) copyFile(from, new File(dst, img));
             }
             data.id = sanitizeId(newId);
             data.name = newName;
