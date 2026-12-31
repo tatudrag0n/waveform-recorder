@@ -1,5 +1,5 @@
 #!/bin/bash
-# Maintainer build for Waveform Recorder (pure Java, no external deps).
+# Maintainer build for utAIte WR-25 (pure Java, no external deps).
 #
 # Unlike a plain `./gradlew assembleDebug`, this script refuses to build
 # without the maintainer's signing key and verifies the signer fingerprint
@@ -90,6 +90,7 @@ fi
 
 DELIVERABLE_DIR="${DELIVERABLE_DIR:-$HOME/workspace/your_files}"
 mkdir -p "$DELIVERABLE_DIR"
-cp "$APK" "$DELIVERABLE_DIR/waveform-recorder-v1.0.apk"
+VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)"
+cp "$APK" "$DELIVERABLE_DIR/utaite-wr25-v$VERSION.apk"
 echo "APK: $PROJECT_DIR/$APK"
-echo "Deliverable: $DELIVERABLE_DIR/waveform-recorder-v1.0.apk"
+echo "Deliverable: $DELIVERABLE_DIR/utaite-wr25-v$VERSION.apk"

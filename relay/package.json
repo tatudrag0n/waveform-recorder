@@ -1,0 +1,1 @@
+{"description":"utAIte WR-25 remote MCP relay (Cloudflare Worker + Durable Object)","engines":{"node":">=22"},"name":"utaite-relay","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev","test":"node --test test/relay.test.js"},"type":"module","version":"0.1.0"}

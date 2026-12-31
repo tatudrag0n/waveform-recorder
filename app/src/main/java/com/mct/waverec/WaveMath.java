@@ -35,6 +35,63 @@ public final class WaveMath {
         return out;
     }
 
+    /**
+     * RMS level (0..1) per bucket over the whole mono buffer, scaled
+     * so a full-scale sine reads its peak amplitude. Lane mini
+     * waveforms use this instead of peaks: peak buckets of a steady
+     * vocal take are all near maximum and render as a solid band,
+     * while RMS follows the note envelope and gaps.
+     */
+    public static float[] rmsPeaks(short[] pcm, int buckets) {
+        float[] out = new float[Math.max(0, buckets)];
+        if (pcm == null || buckets <= 0 || pcm.length == 0) return out;
+        for (int b = 0; b < buckets; b++) {
+            int bStart = (int) ((long) pcm.length * b / buckets);
+            int bEnd = (int) ((long) pcm.length * (b + 1) / buckets);
+            if (bEnd <= bStart) bEnd = Math.min(pcm.length, bStart + 1);
+            double sumSq = 0;
+            for (int i = bStart; i < bEnd; i++) {
+                double v = pcm[i] / 32768.0;
+                sumSq += v * v;
+            }
+            double rms = Math.sqrt(sumSq / (bEnd - bStart));
+            out[b] = (float) Math.min(1.0, rms * Math.sqrt(2.0));
+        }
+        return out;
+    }
+
+    /**
+     * Peak amplitude (0..1) per bucket over interleaved stereo frames
+     * [startFrame, endFrame), taking the larger of L/R per frame.
+     * Same bucketing rules as {@link #peaks}; empty range yields zeros.
+     */
+    public static float[] peaksStereo(short[] interleaved, int startFrame, int endFrame,
+                                      int buckets) {
+        float[] out = new float[Math.max(0, buckets)];
+        if (interleaved == null || buckets <= 0) return out;
+        int frames = interleaved.length / 2;
+        int start = clamp(startFrame, 0, frames);
+        int end = clamp(endFrame, start, frames);
+        int total = end - start;
+        if (total <= 0) return out;
+        for (int b = 0; b < buckets; b++) {
+            int bStart = start + (int) ((long) total * b / buckets);
+            int bEnd = start + (int) ((long) total * (b + 1) / buckets);
+            if (bEnd <= bStart) bEnd = Math.min(end, bStart + 1);
+            int max = 0;
+            for (int f = bStart; f < bEnd; f++) {
+                int l = interleaved[f * 2];
+                if (l < 0) l = -l;
+                int r = interleaved[f * 2 + 1];
+                if (r < 0) r = -r;
+                int v = Math.max(l, r);
+                if (v > max) max = v;
+            }
+            out[b] = Math.min(1f, max / 32768f);
+        }
+        return out;
+    }
+
     /** RMS level (0..1) of pcm[start, end), for the live level meter. */
     public static float rms(short[] pcm, int start, int end) {
         if (pcm == null) return 0f;

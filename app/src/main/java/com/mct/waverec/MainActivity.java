@@ -4,14 +4,25 @@ import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -27,13 +38,19 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
@@ -41,6 +58,7 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.BufferedOutputStream;
@@ -50,29 +68,227 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 波形レコーダー — record singing, trim it, export a waveform video
- * (9:16 / 1:1 / 16:9 MP4) for Instagram Reels etc. Pure Java, no
- * external dependencies. White base + purple accent UI.
+ * utAIte WR-25 — one-screen gadget studio: record, layer,
+ * edit (HanautAI-derived pitch correction / harmony), mix
+ * (auto-mix, de-esser, saturation, doubler, space, loudness master)
+ * and export waveform or scrolling-track video, all without
+ * scrolling. Pure Java, no external dependencies, MCP for AI agents
+ * (off by default; remote relay URL or LAN, token authenticated).
  */
 public class MainActivity extends Activity {
 
     private static final int SAMPLE_RATE = 48_000;
     private static final int MAX_FRAMES = SAMPLE_RATE * 60 * 30; // 30 min cap
+    private static final int MAX_TRACKS = 4;
     private static final int REQ_RECORD = 1;
     private static final int REQ_IMPORT = 2;
-
-    private static final int PURPLE = Color.rgb(124, 58, 237);
-    private static final int PURPLE_DARK = Color.rgb(91, 33, 182);
-    private static final int LAVENDER_BG = Color.rgb(245, 243, 255);
-    private static final int TEXT_DARK = Color.rgb(36, 27, 58);
-    private static final int TEXT_MUTED = Color.rgb(107, 95, 140);
+    private static final int REQ_HANDOFF_IMPORT = 3;
+    private static final int REQ_REFERENCE_IMPORT = 4;
+    private static final String PREFS = "waverec";
+    private static final String PREF_THEME = "theme_index";
+    private static final String PREF_LAST_PROJECT = "last_project_id";
+    private static final String PREF_LEGACY_MIGRATED = "legacy_migrated";
+    private static final String PREF_BG_EFFECT = "bg_effect";
+    private static final String PREF_LOOP_DEFAULT = "loop_default";
+    private static final String PREF_NORMALIZE_DEFAULT = "normalize_default";
+    private static final String PREF_AUTOSAVE = "autosave";
+    private static final String PREF_BUFFER = "buffer_size";
+    private static final String PREF_COUNTIN_DEFAULT = "countin_default";
+    private static final String PREF_ASPECT_DEFAULT = "aspect_default";
+    private static final String PREF_AUDIO_FMT_DEFAULT = "audio_fmt_default";
+    private static final String PREF_VIDEO_FMT_DEFAULT = "video_fmt_default";
+    private static final String PREF_USER_PRESETS = "user_presets";
+    private static final String PREF_MCP_ENABLED = "mcp_enabled";
+    private static final String PREF_MCP_REMOTE_ENABLED =
+            "mcp_remote_enabled";
+    private static final String PREF_MCP_REMOTE_ID = "mcp_remote_id";
+    private static final String PREF_MCP_REMOTE_TOKEN =
+            "mcp_remote_token";
+    private static final String PREF_MCP_TOKEN = "mcp_token";
+    private static final String PREF_TAB = "current_tab";
+    private static final int TAB_RECORD = 0;
+    private static final int TAB_MIX = 1;
+    private static final int TAB_EXPORT = 2;
+    private static final int TAB_HISTORY = 3;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+
+    // ---- persistent-ish state (survives UI rebuild on theme change) ----
+    private final List<Mixer.Track> tracks = new ArrayList<>();
+    private int selectedTrack = -1;
+    private final Mixer.Master master = new Mixer.Master();
+    private int themeIndex = 0;
+    private String titleText = "";
+    private volatile int trimStartPermille = 0;
+    private volatile int trimEndPermille = 1000;
+    private int aspectId = 100;
+    private String audioFormatId = "wav";
+    private String videoFormatId = "mp4";
+    private boolean countIn = true;
+    private boolean bgEffect = false;
+    private volatile boolean loopPlayback = false;
+    private boolean autosaveEnabled = true;
+    private int bufferSizeIndex = 1; // 0 small / 1 standard / 2 large
+    private final LiveMixer liveMixer = new LiveMixer(SAMPLE_RATE);
+    private volatile double liveNormGain = 1.0;
+    private volatile java.util.List<Mixer.Track> playbackSnapshot =
+            new ArrayList<>();
+    private volatile boolean writerDone = false;
+    private long cumulativeWritten = 0;
+    private final java.util.ArrayDeque<long[]> playSegments =
+            new java.util.ArrayDeque<>();
+    private Button loopButton;
+    private Button mixPlayButton;
+    private Button mixLoopButton;
+    private TextView mixTimeLabel;
+    private TextView mixStatusLabel;
+    private WaveformView mixWaveform;
+    private int currentTab = TAB_RECORD;
+    private final View[] tabPages = new View[4];
+    private final Button[] tabButtons = new Button[4];
+    private View recordDot;
+    private View exportDot;
+    private View settingsPage;
+    private View overlayPage;
+    private TextView overlayTitle;
+    private LinearLayout overlayContainer;
+    private LinearLayout editPanelLayout;
+    private Button trackEditorButton;
+    private LinearLayout detailPanelLayout;
+    private LinearLayout detailContainer;
+    private LinearLayout exportPanelLayout;
+    private LinearLayout projectPanelLayout;
+    private Button detailTrackKey;
+    private int editorPage = 0;
+    private LinearLayout editorPageContainer;
+    private Button detailMasterKey;
+    private Button detailEditKey;
+    private boolean overlayOpen = false;
+    // Which panel is open ("" = none): export / project / detail0 /
+    // detail1 / settings. Panel keys toggle: pressing the key of the
+    // open panel closes it.
+    private String openPanel = "";
+    private Button exportKeyRef;
+    private Button projectKeyRef;
+    private Button settingsKeyRef;
+    private Button masterKeyRef;
+    private String videoStyle = "waveform"; // waveform | tracks
+    // Trim mode: pending fractions while handles are being dragged.
+    private boolean trimMode = false;
+    private int trimBackupStart = 0;
+    private int trimBackupEnd = 1000;
+    private LinearLayout trimBarLayout;
+    private TextView trimRangeLabel;
+    private LinearLayout laneAreaLayout;
+    private LinearLayout addRowLayout;
+    private LinearLayout undoBarLayout;
+    private TextView undoLabel;
+    private Mixer.Track undoTrack;
+    private int undoIndex = -1;
+    private int undoSelected = -1;
+    private final Runnable undoHideRunnable = () -> {
+        if (undoBarLayout != null) undoBarLayout.setVisibility(View.GONE);
+        undoTrack = null;
+    };
+    // Pitch edit state per track (identity-keyed, non-destructive).
+    private boolean editMode = false;
+    private LinearLayout editBarLayout;
+    private TextView editInfoLabel;
+    private Button editKeyButton;
+    private Button editAbButton;
+    private final java.util.Map<Mixer.Track, PitchEdit.Analysis> editAnalyses =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, short[]> editOriginals =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, short[]> editProcessed =
+            new java.util.IdentityHashMap<>();
+    private int editKeyRoot = 0;
+    private MusicTheory.Scale editScale = MusicTheory.Scale.MAJOR;
+    private double editCorrection = 0.75;
+    private double editFlexTune = 0.5;
+    private LinearLayout editPageFinish;
+    private Button editSegFinish;
+    private final Button[] editFlexButtons = new Button[3];
+    // Record mode: 0 normal / 1 punch-in / 2 loop recording.
+    private int recordMode = 0;
+    private Button recordModeKeyRef;
+    private Takes.LoopRecorder loopRecorder;
+    private int punchStartFrame = 0;
+    private Mixer.Track recordTargetTrack;
+    private double projectBpm = 120;
+    private Automation.Param automationParam = Automation.Param.VOLUME_DB;
+    private final java.util.Map<Mixer.Track, short[]> cleanupOriginals =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, short[]> cleanupProcessed =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, Cleanup.Settings> cleanupSettings =
+            new java.util.IdentityHashMap<>();
+    private boolean editAnalyzing = false;
+    private View topBarLayout;
+    private View transportLayout;
+    private View timeRowLayout;
+    private PitchEdit.Blob selectedBlob;
+    private int editPage = 0; // 0 = correction, 1 = selected note
+    private LinearLayout editPageCorrect;
+    private LinearLayout editPageNote;
+    private Button editSegCorrect;
+    private Button editSegNote;
+    private TextView editReadout;
+    private Button editPlayButton;
+    private Button editFollowButton;
+    private Button editLoopButton;
+    private Button editMuteButton;
+    private final Button[] editStrengthButtons = new Button[3];
+    /** Undo snapshots: blob copies + processed PCM before each edit. */
+    private static final class EditSnapshot {
+        java.util.List<PitchEdit.Blob> blobs;
+        short[] processed;
+        boolean applied;
+    }
+    private final java.util.ArrayDeque<EditSnapshot> editUndoStack =
+            new java.util.ArrayDeque<>();
+    private volatile boolean editRangeActive = false;
+    private volatile boolean editRangeLoop = false;
+    private volatile int editRangeStartFrame = 0;
+    private volatile int editRangeEndFrame = 0;
+    private int plateTapCount = 0;
+    private long plateTapMs = 0;
+    private View tabIndicator;
+    private View tabStrip;
+    private ObjectAnimator recordDotPulse;
+    private boolean settingsOpen = false;
+    private CheckBox countInBoxRef;
+    private CheckBox normalizeBoxRef;
+    private CheckBox bgEffectBoxRef;
+    private java.util.List<Presets.Preset> userPresets = new ArrayList<>();
+
+    // Project state (v2.1)
+    private String currentProjectId = null;
+    private String currentProjectName = "";
+    private long currentProjectCreatedAtMs = 0;
+    private volatile boolean dirty = false;
+    private boolean loadingProject = false;
+    private int saveGeneration = 0;
+    private final Object saveLock = new Object();
+    private boolean librarySortByName = false;
+    private String libraryQuery = "";
+    private TextView projectLabel;
+    private LinearLayout libraryLayout;
+    private TextView libraryHeader;
+    private TextView autosaveStateLabel;
+
+    // Mixdown state (stereo interleaved PCM16)
+    private short[] mixPcm = null;
+    private int mixFrames = 0;
+    private volatile boolean rendering = false;
+    private final AtomicBoolean renderQueued = new AtomicBoolean(false);
 
     // Views
     private WaveformView waveform;
@@ -84,17 +300,31 @@ public class MainActivity extends Activity {
     private Button pauseRecordButton;
     private Button playButton;
     private Button importButton;
-    private SeekBar trimStartBar;
-    private SeekBar trimEndBar;
+    private LinearLayout trackListLayout;
+    private LinearLayout trackEditorLayout;
     private EditText titleInput;
-    private RadioGroup aspectGroup;
     private Button exportButton;
     private Button cancelExportButton;
     private ProgressBar exportProgress;
     private Button shareVideoButton;
-    private Button saveWavButton;
-    private Button shareWavButton;
+    private Button saveAudioButton;
+    private Button shareAudioButton;
     private ObjectAnimator recordPulse;
+    private TextView pitchNoteLabel;
+    private TextView pitchDetailLabel;
+    private PitchViews.CentsMeter centsMeter;
+    private LinearLayout nextStepRow;
+    private TextView exportSummaryLabel;
+    private Button mixEmptyCta;
+    private Button mixRecordButton;
+    private long lastPitchUpdateMs = 0;
+    // Noise reduction: original PCM kept per track for A/B + undo.
+    private final java.util.Map<Mixer.Track, short[]> nrOriginals =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, short[]> nrProcessed =
+            new java.util.IdentityHashMap<>();
+    private final java.util.Map<Mixer.Track, Integer> nrStrength =
+            new java.util.IdentityHashMap<>();
 
     // Recording state
     private AudioRecord audioRecord;
@@ -104,349 +334,3463 @@ public class MainActivity extends Activity {
     private AudioImporter.GrowableShorts recordBuffer;
     private volatile float currentLevel = 0f;
     private long lastLiveUpdateMs = 0;
+    private AudioTrack overdubTrack;
+    private Thread overdubThread;
+    private volatile boolean overdubPlaying = false;
 
-    // Loaded audio state
-    private short[] pcm = null;
-    private String sourceName = "";
-    private Uri lastVideoUri = null;
-    private Uri lastWavUri = null;
-
-    // Playback state
+    // Playback state (stereo mix)
     private AudioTrack audioTrack;
     private Thread playThread;
     private volatile boolean playing = false;
     private volatile int playPosFrames = 0;
     private volatile int writerPosFrames = 0;
-    private int headBasePosition = 0;   // playbackHeadPosition at segment start
-    private int headBaseFrames = 0;     // playPosFrames at segment start
+    private int headBasePosition = 0;
+    private int headBaseFrames = 0;
 
     // Export state
     private final AtomicBoolean exportCancelled = new AtomicBoolean(false);
     private volatile boolean exporting = false;
+    private Uri lastVideoUri = null;
+    private String lastVideoMime = "video/mp4";
+    private Uri lastAudioUri = null;
+    private String lastAudioMime = "audio/wav";
+
+    private Themes.Theme theme() {
+        return Themes.ALL[Math.max(0, Math.min(themeIndex, Themes.ALL.length - 1))];
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        themeIndex = prefs.getInt(PREF_THEME, 0);
+        bgEffect = prefs.getBoolean(PREF_BG_EFFECT, false);
+        countIn = prefs.getBoolean(PREF_COUNTIN_DEFAULT, true);
+        loopPlayback = prefs.getBoolean(PREF_LOOP_DEFAULT, false);
+        master.normalize = prefs.getBoolean(PREF_NORMALIZE_DEFAULT, true);
+        autosaveEnabled = prefs.getBoolean(PREF_AUTOSAVE, true);
+        bufferSizeIndex = Math.max(0, Math.min(2, prefs.getInt(PREF_BUFFER, 1)));
+        aspectId = prefs.getInt(PREF_ASPECT_DEFAULT, 100);
+        audioFormatId = prefs.getString(PREF_AUDIO_FMT_DEFAULT, "wav");
+        videoFormatId = prefs.getString(PREF_VIDEO_FMT_DEFAULT, "mp4");
+        userPresets = Presets.fromJson(prefs.getString(PREF_USER_PRESETS, "[]"));
+        currentTab = Math.max(0, Math.min(3, prefs.getInt(PREF_TAB, TAB_RECORD)));
         setContentView(buildUi());
         updateControls();
+        restoreOnLaunch();
+        initMcp();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (trimMode) {
+            exitTrimMode(false);
+            return;
+        }
+        if (editMode) {
+            exitEditMode();
+            return;
+        }
+        if (settingsOpen) {
+            closeSettings();
+            return;
+        }
+        if (overlayOpen) {
+            closeOverlay();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Flush any pending edit so a kill after this point loses nothing.
+        if (dirty && autosaveEnabled) saveCurrentProjectAsync(false, null);
     }
 
     @Override
     protected void onDestroy() {
         exportCancelled.set(true);
         stopPlayback();
+        stopOverdub();
         if (recording) stopRecordingInternal(false);
         super.onDestroy();
     }
 
     // ------------------------------------------------------------------ UI
 
-    private View buildUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.WHITE);
-        scroll.setFillViewport(true);
+    private TextView tabHeader(String text) {
+        TextView header = new TextView(this);
+        header.setText(text);
+        header.setTextSize(18);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        header.setLetterSpacing(0.06f);
+        header.setTextColor(theme().text);
+        return header;
+    }
 
+    /** Silk-printed micro label on the chassis. */
+    private TextView silkLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(10);
+        label.setTypeface(Typeface.DEFAULT_BOLD);
+        label.setLetterSpacing(0.18f);
+        label.setTextColor(theme().muted);
+        return label;
+    }
+
+    private float density() {
+        return getResources().getDisplayMetrics().density;
+    }
+
+    /**
+     * One-screen studio (v2.5.0): no tabs. The work is one flow —
+     * record, layer, adjust, export — so there is one LCD, one
+     * transport fixed in the thumb zone, track lanes in the middle
+     * (empty lanes folded away), and detail/export/project/settings
+     * as panels that swap the centre while transport stays put.
+     * The LCD flexes: lanes growing shrinks the LCD, never the keys.
+     */
+    private View buildUi() {
+        Themes.Theme t = theme();
+        overlayOpen = false;
+        mixWaveform = null;
+        mixPlayButton = null;
+        mixLoopButton = null;
+        mixRecordButton = null;
+        mixTimeLabel = null;
+        mixStatusLabel = null;
+        mixEmptyCta = null;
+        nextStepRow = null;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(24), dp(20), dp(32));
-        scroll.addView(root, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.setPadding(dp(16), dp(6), dp(16), dp(6));
 
-        TextView title = new TextView(this);
-        title.setText("波形レコーダー");
-        title.setTextSize(28);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(TEXT_DARK);
-        root.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("録音して、波形動画にして、リールへ。");
-        subtitle.setTextSize(14);
-        subtitle.setTextColor(TEXT_MUTED);
-        subtitle.setPadding(0, dp(4), 0, dp(16));
-        root.addView(subtitle);
-
+        // ---- LCD unit (waveform idle/playback, tuner while recording).
         waveform = new WaveformView(this);
+        waveform.setTheme(t);
+        waveform.setContentDescription("波形表示。タップでシーク");
         waveform.setOnSeekListener(fraction -> {
-            if (pcm == null || recording) return;
+            if (tracks.isEmpty() || recording) return;
             int[] trim = currentTrimFrames();
-            int target = (int) (fraction * pcm.length);
+            int target = (int) (fraction * timelineFrames());
             target = WaveMath.clamp(target, trim[0], Math.max(trim[0], trim[1] - 1));
             seekTo(target);
         });
+        waveform.setOnTrimListener((start, end, finished) -> {
+            // Live-update the pending trim; 適用 commits, 取消 restores.
+            trimStartPermille = Math.round(start * 1000);
+            trimEndPermille = Math.round(end * 1000);
+            updateTrimRangeLabel();
+            updateTimeLabel();
+        });
+        waveform.setOnBlobListener(new WaveformView.OnBlobListener() {
+            @Override public void onBlobEdited(PitchEdit.Blob blob,
+                                               int previousMidi) {
+                selectedBlob = blob;
+                int next = blob.targetMidi;
+                blob.targetMidi = previousMidi;
+                pushEditUndo();
+                blob.targetMidi = next;
+                applyPitchEdit(false);
+            }
+            @Override public void onBlobSelected(PitchEdit.Blob blob) {
+                selectBlob(blob, true);
+            }
+        });
+        // LCD floor: lanes compress before the LCD does (v2.8.0).
+        waveform.setMinimumHeight(dp(120));
         root.addView(waveform, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(180)));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        // ---- Display row: time, status, pitch note.
+        LinearLayout timeRow = new LinearLayout(this);
+        timeRow.setOrientation(LinearLayout.HORIZONTAL);
+        timeRow.setGravity(Gravity.CENTER_VERTICAL);
+        timeRow.setPadding(0, dp(4), 0, 0);
         timeLabel = new TextView(this);
-        timeLabel.setText("0:00 / 0:00");
+        setTimeText("0:00 / 0:00");
         timeLabel.setTextSize(22);
-        timeLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        timeLabel.setTextColor(PURPLE_DARK);
-        timeLabel.setGravity(Gravity.CENTER);
-        timeLabel.setPadding(0, dp(12), 0, dp(2));
-        root.addView(timeLabel);
-
+        timeLabel.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        timeLabel.setTextColor(t.text);
+        timeRow.addView(timeLabel);
         statusLabel = new TextView(this);
-        statusLabel.setText("録音ボタンを押して歌い始めよう");
-        statusLabel.setTextSize(13);
-        statusLabel.setTextColor(TEXT_MUTED);
-        statusLabel.setGravity(Gravity.CENTER);
-        root.addView(statusLabel);
+        setStatusText(tracks.isEmpty() ? "RECで録音開始"
+                : "トラック " + tracks.size() + " 本");
+        statusLabel.setTextSize(12);
+        statusLabel.setTextColor(t.muted);
+        statusLabel.setSingleLine(true);
+        statusLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusLabel.setGravity(Gravity.END);
+        statusLabel.setPadding(dp(10), 0, dp(8), 0);
+        timeRow.addView(statusLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pitchNoteLabel = new TextView(this);
+        pitchNoteLabel.setText("--");
+        pitchNoteLabel.setTextSize(18);
+        pitchNoteLabel.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        pitchNoteLabel.setTextColor(t.text);
+        pitchNoteLabel.setGravity(Gravity.END);
+        timeRow.addView(pitchNoteLabel, new LinearLayout.LayoutParams(
+                dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
+        timeRowLayout = timeRow;
+        root.addView(timeRow);
+        // Cents meter lives in the detail panel; the LCD tuner is the
+        // recording display. Keep the view for pitch updates.
+        centsMeter = new PitchViews.CentsMeter(this);
+        centsMeter.setTheme(t);
+        centsMeter.setVisibility(View.GONE);
+        pitchDetailLabel = new TextView(this);
+        pitchDetailLabel.setVisibility(View.GONE);
 
         levelBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         levelBar.setMax(100);
         levelBar.setProgress(0);
-        levelBar.setProgressTintList(ColorStateList.valueOf(PURPLE));
-        levelBar.setProgressBackgroundTintList(
-                ColorStateList.valueOf(Color.rgb(221, 214, 254)));
+        levelBar.setProgressDrawable(segmentMeterBg());
+        levelBar.setContentDescription("入力レベル");
         LinearLayout.LayoutParams levelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
-        levelLp.topMargin = dp(12);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(11));
+        levelLp.topMargin = dp(3);
         root.addView(levelBar, levelLp);
 
-        // Record row: big round button + pause/resume.
-        LinearLayout recordRow = new LinearLayout(this);
-        recordRow.setOrientation(LinearLayout.HORIZONTAL);
-        recordRow.setGravity(Gravity.CENTER);
-        recordRow.setPadding(0, dp(20), 0, dp(4));
+        // ---- Track lanes (only used lanes + one add key).
+        laneAreaLayout = new LinearLayout(this);
+        laneAreaLayout.setOrientation(LinearLayout.VERTICAL);
+        root.addView(laneAreaLayout);
+        trackListLayout = new LinearLayout(this);
+        trackListLayout.setOrientation(LinearLayout.VERTICAL);
+        trackListLayout.setPadding(0, dp(6), 0, 0);
+        laneAreaLayout.addView(trackListLayout);
+        LinearLayout addRow = new LinearLayout(this);
+        addRowLayout = addRow;
+        addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setPadding(0, dp(6), 0, 0);
+        importButton = secondaryButton("＋ レーン追加");
+        importButton.setTextSize(14);
+        importButton.setContentDescription("レーンを追加。録音または取り込み");
+        importButton.setOnClickListener(v -> {
+            String[] items = {"録音する", "音声を取り込む（伴奏など）"};
+            new AlertDialog.Builder(this)
+                    .setTitle("レーン追加")
+                    .setItems(items, (d, which) -> {
+                        if (which == 0) onRecordButton();
+                        else onImportButton();
+                    })
+                    .show();
+        });
+        addRow.addView(importButton, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        Button modeButton = secondaryButton(recordModeLabel());
+        recordModeKeyRef = modeButton;
+        modeButton.setTextSize(12);
+        modeButton.setSingleLine(true);
+        modeButton.setContentDescription(
+                "録音方式を切り替える。通常、パンチイン、ループ録音");
+        modeButton.setOnClickListener(v -> cycleRecordMode());
+        LinearLayout.LayoutParams modeLp =
+                new LinearLayout.LayoutParams(dp(104), dp(48));
+        modeLp.leftMargin = dp(8);
+        addRow.addView(modeButton, modeLp);
+        Button masterButton = secondaryButton("マスター");
+        masterKeyRef = masterButton;
+        masterButton.setTextSize(13);
+        masterButton.setSingleLine(true);
+        masterButton.setContentDescription("マスターとトリミングを開く。再度押すと閉じる");
+        masterButton.setOnClickListener(v -> toggleDetail(1));
+        LinearLayout.LayoutParams masterLp =
+                new LinearLayout.LayoutParams(dp(96), dp(48));
+        masterLp.leftMargin = dp(8);
+        addRow.addView(masterButton, masterLp);
+        laneAreaLayout.addView(addRow);
+        root.addView(buildTrimBar());
+        root.addView(buildEditBar());
+        root.addView(buildUndoBar());
+        trackEditorLayout = new LinearLayout(this);
+        trackEditorLayout.setOrientation(LinearLayout.VERTICAL);
+        rebuildTrackUi();
 
-        recordButton = new Button(this);
-        recordButton.setText("●");
-        recordButton.setTextSize(30);
-        recordButton.setTextColor(Color.WHITE);
-        recordButton.setBackground(ovalBg(PURPLE));
-        recordButton.setOnClickListener(v -> onRecordButton());
-        addPressMotion(recordButton);
-        recordRow.addView(recordButton, new LinearLayout.LayoutParams(dp(84), dp(84)));
+        // ---- Detail panel: track editor / master+trim, centre swap.
+        // ---- Detail panel: track editor / master, centre swap.
+        editPanelLayout = buildMasterPanel(t);
 
-        pauseRecordButton = secondaryButton("一時停止");
-        pauseRecordButton.setOnClickListener(v -> onPauseRecordButton());
-        LinearLayout.LayoutParams pauseLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(52));
-        pauseLp.leftMargin = dp(16);
-        recordRow.addView(pauseRecordButton, pauseLp);
-        root.addView(recordRow);
+        detailPanelLayout = new LinearLayout(this);
+        detailPanelLayout.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout detailSeg = new LinearLayout(this);
+        detailSeg.setOrientation(LinearLayout.HORIZONTAL);
+        detailSeg.setBackground(Material.channel(t, density(), dp(4)));
+        detailSeg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        detailTrackKey = new Button(this);
+        detailTrackKey.setText("調整");
+        detailTrackKey.setTextSize(13);
+        detailTrackKey.setAllCaps(false);
+        detailTrackKey.setSingleLine(true);
+        flatButton(detailTrackKey);
+        detailTrackKey.setOnClickListener(v -> showDetail(0));
+        addPressMotion(detailTrackKey);
+        detailSeg.addView(detailTrackKey, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        detailEditKey = new Button(this);
+        detailEditKey.setText("編集");
+        detailEditKey.setTextSize(13);
+        detailEditKey.setAllCaps(false);
+        detailEditKey.setSingleLine(true);
+        flatButton(detailEditKey);
+        detailEditKey.setContentDescription("ピッチ編集を開く");
+        detailEditKey.setOnClickListener(v -> enterEditMode());
+        addPressMotion(detailEditKey);
+        detailSeg.addView(detailEditKey, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        detailMasterKey = new Button(this);
+        detailMasterKey.setText("マスター");
+        detailMasterKey.setTextSize(13);
+        detailMasterKey.setAllCaps(false);
+        detailMasterKey.setSingleLine(true);
+        flatButton(detailMasterKey);
+        detailMasterKey.setOnClickListener(v -> showDetail(1));
+        addPressMotion(detailMasterKey);
+        detailSeg.addView(detailMasterKey, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        detailPanelLayout.addView(detailSeg);
+        detailContainer = new LinearLayout(this);
+        detailContainer.setOrientation(LinearLayout.VERTICAL);
+        detailPanelLayout.addView(detailContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView recordHint = new TextView(this);
-        recordHint.setText("● 録音開始 / ■ 停止");
-        recordHint.setTextSize(12);
-        recordHint.setTextColor(TEXT_MUTED);
-        recordHint.setGravity(Gravity.CENTER);
-        root.addView(recordHint);
-
-        // Play / import row.
-        LinearLayout playRow = new LinearLayout(this);
-        playRow.setOrientation(LinearLayout.HORIZONTAL);
-        playRow.setPadding(0, dp(18), 0, 0);
-        playButton = primaryButton("▶ 再生");
-        playButton.setOnClickListener(v -> onPlayButton());
-        playRow.addView(playButton, weightedLp(0));
-        importButton = secondaryButton("音声を取り込む");
-        importButton.setOnClickListener(v -> onImportButton());
-        playRow.addView(importButton, weightedLp(dp(12)));
-        root.addView(playRow);
-
-        // Trim section.
-        root.addView(sectionLabel("トリミング（再生・書き出しに反映）"));
-        trimStartBar = trimSeekBar();
-        trimEndBar = trimSeekBar();
-        trimEndBar.setProgress(1000);
-        SeekBar.OnSeekBarChangeListener trimListener =
-                new SeekBar.OnSeekBarChangeListener() {
-                    @Override public void onProgressChanged(SeekBar bar, int p, boolean user) {
-                        if (user) onTrimChanged(bar);
-                    }
-                    @Override public void onStartTrackingTouch(SeekBar bar) {}
-                    @Override public void onStopTrackingTouch(SeekBar bar) {}
-                };
-        trimStartBar.setOnSeekBarChangeListener(trimListener);
-        trimEndBar.setOnSeekBarChangeListener(trimListener);
-        root.addView(labeledBar("開始", trimStartBar));
-        root.addView(labeledBar("終了", trimEndBar));
-        trimLabel = new TextView(this);
-        trimLabel.setTextSize(13);
-        trimLabel.setTextColor(TEXT_MUTED);
-        root.addView(trimLabel);
-
-        // Title input.
-        root.addView(sectionLabel("タイトル（動画に入ります）"));
-        titleInput = new EditText(this);
-        titleInput.setHint("曲名など");
-        titleInput.setSingleLine(true);
-        titleInput.setInputType(InputType.TYPE_CLASS_TEXT);
-        titleInput.setTextColor(TEXT_DARK);
-        titleInput.setHintTextColor(TEXT_MUTED);
-        titleInput.setBackground(roundedBg(LAVENDER_BG, dp(14)));
-        titleInput.setPadding(dp(16), dp(14), dp(16), dp(14));
-        root.addView(titleInput, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Aspect ratio.
-        root.addView(sectionLabel("動画サイズ"));
-        aspectGroup = new RadioGroup(this);
+        // ---- Export sheet. Height budget (v2.8.0): summary card,
+        // four compact option rows, one reason line, then the
+        // secondary share row and the primary export key anchored
+        // at the panel bottom via the spacer. The primary key can
+        // never fall off-screen again.
+        exportPanelLayout = new LinearLayout(this);
+        exportPanelLayout.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout summaryCard = new LinearLayout(this);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        summaryCard.setBackground(inputBg());
+        summaryCard.setPadding(dp(14), dp(8), dp(14), dp(8));
+        TextView summaryTitle = new TextView(this);
+        summaryTitle.setText("書き出す内容");
+        summaryTitle.setTextSize(13);
+        summaryTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        summaryTitle.setTextColor(t.text);
+        summaryCard.addView(summaryTitle);
+        exportSummaryLabel = new TextView(this);
+        exportSummaryLabel.setTextSize(14);
+        exportSummaryLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        exportSummaryLabel.setTextColor(t.text);
+        exportSummaryLabel.setSingleLine(true);
+        exportSummaryLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        summaryCard.addView(exportSummaryLabel);
+        LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+        summaryLp.bottomMargin = dp(6);
+        exportPanelLayout.addView(summaryCard, summaryLp);
+        RadioGroup aspectGroup = new RadioGroup(this);
         aspectGroup.setOrientation(RadioGroup.HORIZONTAL);
-        aspectGroup.addView(aspectRadio("9:16 リール", 0, true));
-        aspectGroup.addView(aspectRadio("1:1 正方形", 1, false));
-        aspectGroup.addView(aspectRadio("16:9 横", 2, false));
-        root.addView(aspectGroup);
-
-        // Export.
-        exportButton = primaryButton("波形動画を書き出す");
-        exportButton.setTextSize(17);
-        exportButton.setOnClickListener(v -> onExportButton());
-        LinearLayout.LayoutParams exportLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
-        exportLp.topMargin = dp(22);
-        root.addView(exportButton, exportLp);
-
+        aspectGroup.addView(aspectRadio("9:16 リール", 100));
+        aspectGroup.addView(aspectRadio("1:1 正方形", 101));
+        aspectGroup.addView(aspectRadio("16:9 横", 102));
+        aspectGroup.check(aspectId);
+        aspectGroup.setOnCheckedChangeListener((g, id) -> {
+            aspectId = id;
+            markDirty();
+            updateControls();
+        });
+        exportPanelLayout.addView(exportOptionRow("動画サイズ", aspectGroup));
+        RadioGroup styleGroup = new RadioGroup(this);
+        styleGroup.setOrientation(RadioGroup.HORIZONTAL);
+        styleGroup.addView(aspectRadio("波形", 110));
+        styleGroup.addView(aspectRadio("トラックが流れる", 111));
+        styleGroup.check("tracks".equals(videoStyle) ? 111 : 110);
+        styleGroup.setOnCheckedChangeListener((g, id) -> {
+            videoStyle = id == 111 ? "tracks" : "waveform";
+            markDirty();
+            updateControls();
+        });
+        exportPanelLayout.addView(exportOptionRow("映像スタイル", styleGroup));
+        exportPanelLayout.addView(exportOptionRow("動画形式", videoFormatGroup()));
+        exportPanelLayout.addView(exportOptionRow("音声形式", audioFormatGroup()));
+        TextView formatReason = reasonLabel(
+                "⊘はこの端末にエンコーダがなく書き出せません");
+        formatReason.setPadding(dp(84), 0, 0, 0);
+        exportPanelLayout.addView(formatReason, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
+        CheckBox bgEffectBox = new CheckBox(this);
+        bgEffectBoxRef = bgEffectBox;
+        bgEffectBox.setText("背景エフェクト");
+        bgEffectBox.setSingleLine(true);
+        bgEffectBox.setChecked(bgEffect);
+        styleToggle(bgEffectBox);
+        bgEffectBox.setOnCheckedChangeListener((b, checked) -> {
+            bgEffect = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(PREF_BG_EFFECT, checked).apply();
+            markDirty();
+        });
+        exportPanelLayout.addView(bgEffectBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        LinearLayout extraExportRow = new LinearLayout(this);
+        extraExportRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button stemsButton = secondaryButton("ステム一括");
+        stemsButton.setTextSize(13);
+        stemsButton.setSingleLine(true);
+        stemsButton.setContentDescription("トラックごとに分けて書き出す");
+        stemsButton.setOnClickListener(v -> exportStems());
+        extraExportRow.addView(stemsButton, weightedLp48(0));
+        Button midiButton = secondaryButton("MIDI書き出し");
+        midiButton.setTextSize(13);
+        midiButton.setSingleLine(true);
+        midiButton.setContentDescription("選択トラックの音符をMIDIにする");
+        midiButton.setOnClickListener(v -> exportMidi());
+        extraExportRow.addView(midiButton, weightedLp48(dp(8)));
+        Button normalizedButton = secondaryButton("正規化書き出し");
+        normalizedButton.setTextSize(13);
+        normalizedButton.setSingleLine(true);
+        normalizedButton.setContentDescription(
+                "ラウドネスを目標値にそろえて音声を書き出す");
+        normalizedButton.setOnClickListener(v -> exportNormalizedAudio());
+        extraExportRow.addView(normalizedButton, weightedLp48(dp(8)));
+        exportPanelLayout.addView(extraExportRow);
+        View exportSpacer = new View(this);
+        exportPanelLayout.addView(exportSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout progressRow = new LinearLayout(this);
+        progressRow.setOrientation(LinearLayout.HORIZONTAL);
+        progressRow.setGravity(Gravity.CENTER_VERTICAL);
         exportProgress = new ProgressBar(this, null,
                 android.R.attr.progressBarStyleHorizontal);
         exportProgress.setMax(1000);
-        exportProgress.setProgressTintList(ColorStateList.valueOf(PURPLE));
-        exportProgress.setProgressBackgroundTintList(
-                ColorStateList.valueOf(Color.rgb(221, 214, 254)));
+        exportProgress.setProgressDrawable(grooveBg(t.text, dp(6)));
         exportProgress.setVisibility(View.GONE);
-        LinearLayout.LayoutParams progLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
-        progLp.topMargin = dp(14);
-        root.addView(exportProgress, progLp);
-
-        cancelExportButton = secondaryButton("書き出しをキャンセル");
+        progressRow.addView(exportProgress, new LinearLayout.LayoutParams(
+                0, dp(12), 1f));
+        cancelExportButton = secondaryButton("キャンセル");
+        cancelExportButton.setTextSize(13);
         cancelExportButton.setVisibility(View.GONE);
         cancelExportButton.setOnClickListener(v -> exportCancelled.set(true));
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        cancelLp.topMargin = dp(10);
-        root.addView(cancelExportButton, cancelLp);
-
-        // Share / save row.
+        LinearLayout.LayoutParams cancelLp =
+                new LinearLayout.LayoutParams(dp(118), dp(48));
+        cancelLp.leftMargin = dp(8);
+        progressRow.addView(cancelExportButton, cancelLp);
+        exportPanelLayout.addView(progressRow);
         LinearLayout shareRow = new LinearLayout(this);
         shareRow.setOrientation(LinearLayout.HORIZONTAL);
-        shareRow.setPadding(0, dp(16), 0, 0);
+        shareRow.setPadding(0, dp(6), 0, 0);
         shareVideoButton = secondaryButton("動画を共有");
-        shareVideoButton.setOnClickListener(v -> shareUri(lastVideoUri, "video/mp4"));
-        shareRow.addView(shareVideoButton, weightedLp(0));
-        saveWavButton = secondaryButton("WAV保存");
-        saveWavButton.setOnClickListener(v -> saveWav(false));
-        shareRow.addView(saveWavButton, weightedLp(dp(10)));
-        shareWavButton = secondaryButton("WAV共有");
-        shareWavButton.setOnClickListener(v -> saveWav(true));
-        shareRow.addView(shareWavButton, weightedLp(dp(10)));
-        root.addView(shareRow);
+        shareVideoButton.setTextSize(13);
+        shareVideoButton.setSingleLine(true);
+        shareVideoButton.setOnClickListener(v -> shareUri(lastVideoUri, lastVideoMime));
+        shareRow.addView(shareVideoButton, weightedLp48(0));
+        saveAudioButton = secondaryButton("音声保存");
+        saveAudioButton.setTextSize(13);
+        saveAudioButton.setSingleLine(true);
+        saveAudioButton.setOnClickListener(v -> saveAudio(false));
+        shareRow.addView(saveAudioButton, weightedLp48(dp(8)));
+        shareAudioButton = secondaryButton("音声共有");
+        shareAudioButton.setTextSize(13);
+        shareAudioButton.setSingleLine(true);
+        shareAudioButton.setOnClickListener(v -> saveAudio(true));
+        shareRow.addView(shareAudioButton, weightedLp48(dp(8)));
+        exportPanelLayout.addView(shareRow);
+        exportButton = primaryButton("波形動画を書き出す");
+        exportButton.setTextSize(17);
+        exportButton.setSingleLine(true);
+        exportButton.setOnClickListener(v -> onExportVideoButton());
+        LinearLayout.LayoutParams exportLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60));
+        exportLp.topMargin = dp(8);
+        exportPanelLayout.addView(exportButton, exportLp);
 
-        TextView footer = new TextView(this);
-        footer.setText("動画は Movies/WaveformRecorder、WAVは Music/WaveformRecorder に保存されます。"
-                + "波形をタップ／ドラッグでシークできます。");
-        footer.setTextSize(12);
-        footer.setTextColor(TEXT_MUTED);
-        footer.setPadding(0, dp(18), 0, 0);
-        root.addView(footer);
+        // ---- Project panel: actions + history list (internal scroll).
+        // Duplicate lives on each project row only; the top row is
+        // new / save-as / save-now, with the autosave state stated.
+        projectPanelLayout = new LinearLayout(this);
+        projectPanelLayout.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout projectActions = new LinearLayout(this);
+        projectActions.setOrientation(LinearLayout.HORIZONTAL);
+        String[] actionLabels = {"新規", "別名で保存", "今すぐ保存"};
+        for (int i = 0; i < actionLabels.length; i++) {
+            final int which = i;
+            Button action = secondaryButton(actionLabels[i]);
+            action.setTextSize(13);
+            action.setSingleLine(true);
+            action.setOnClickListener(v -> {
+                if (which == 0) onNewProject();
+                else if (which == 1) onSaveAsButton();
+                else onSaveButton();
+            });
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    0, dp(48), 1f);
+            if (i > 0) alp.leftMargin = dp(6);
+            projectActions.addView(action, alp);
+        }
+        projectPanelLayout.addView(projectActions);
+        LinearLayout handoffRow = new LinearLayout(this);
+        handoffRow.setOrientation(LinearLayout.HORIZONTAL);
+        handoffRow.setPadding(0, dp(6), 0, 0);
+        Button handoffExport = secondaryButton("受け渡し書き出し");
+        handoffExport.setTextSize(13);
+        handoffExport.setSingleLine(true);
+        handoffExport.setContentDescription(
+                "HanautAIと受け渡しできる形式で書き出す");
+        handoffExport.setOnClickListener(v -> exportHandoff());
+        handoffRow.addView(handoffExport, weightedLp48(0));
+        Button handoffImport = secondaryButton("受け渡し読み込み");
+        handoffImport.setTextSize(13);
+        handoffImport.setSingleLine(true);
+        handoffImport.setContentDescription(
+                "受け渡し形式のプロジェクトを読み込む");
+        handoffImport.setOnClickListener(v -> importHandoff());
+        handoffRow.addView(handoffImport, weightedLp48(dp(8)));
+        projectPanelLayout.addView(handoffRow);
+        autosaveStateLabel = new TextView(this);
+        autosaveStateLabel.setTextSize(12);
+        autosaveStateLabel.setTextColor(t.muted);
+        autosaveStateLabel.setSingleLine(true);
+        autosaveStateLabel.setPadding(0, dp(6), 0, 0);
+        projectPanelLayout.addView(autosaveStateLabel);
+        LinearLayout libraryTools = new LinearLayout(this);
+        libraryTools.setOrientation(LinearLayout.HORIZONTAL);
+        libraryTools.setGravity(Gravity.CENTER_VERTICAL);
+        libraryTools.setPadding(0, dp(6), 0, 0);
+        EditText searchInput = new EditText(this);
+        searchInput.setHint("プロジェクトを検索");
+        searchInput.setSingleLine(true);
+        searchInput.setText(libraryQuery);
+        searchInput.setTextSize(14);
+        searchInput.setTextColor(t.text);
+        searchInput.setHintTextColor(t.muted);
+        searchInput.setBackground(inputBg());
+        searchInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                libraryQuery = s.toString();
+                rebuildLibrary();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        libraryTools.addView(searchInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        Button sortButton = secondaryButton(librarySortByName ? "名前順" : "更新順");
+        sortButton.setTextSize(13);
+        sortButton.setSingleLine(true);
+        sortButton.setOnClickListener(v -> {
+            librarySortByName = !librarySortByName;
+            sortButton.setText(librarySortByName ? "名前順" : "更新順");
+            rebuildLibrary();
+        });
+        LinearLayout.LayoutParams sortLp = new LinearLayout.LayoutParams(dp(92), dp(48));
+        sortLp.leftMargin = dp(8);
+        libraryTools.addView(sortButton, sortLp);
+        projectPanelLayout.addView(libraryTools);
+        libraryHeader = silkLabel("プロジェクト");
+        libraryHeader.setPadding(0, dp(8), 0, dp(6));
+        projectPanelLayout.addView(libraryHeader);
+        ScrollView libraryScroll = new ScrollView(this);
+        libraryScroll.setFillViewport(true);
+        libraryLayout = new LinearLayout(this);
+        libraryLayout.setOrientation(LinearLayout.VERTICAL);
+        libraryScroll.addView(libraryLayout, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        projectPanelLayout.addView(libraryScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        rebuildLibrary();
 
-        animateIn(root);
-        return scroll;
+        if (mixPcm != null) refreshWaveformForMix();
+        updateLoopButton();
+
+        // Settings panel: one fixed screen, no scrolling.
+        LinearLayout settingsRoot = new LinearLayout(this);
+        settingsRoot.setOrientation(LinearLayout.VERTICAL);
+        settingsRoot.setBackground(Material.faceplate(t, density(), dp(4)));
+        settingsRoot.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout settingsHeader = new LinearLayout(this);
+        settingsHeader.setOrientation(LinearLayout.HORIZONTAL);
+        settingsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView settingsTitle = tabHeader("設定");
+        settingsHeader.addView(settingsTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        settingsSegBasic = secondaryButton("基本");
+        settingsSegBasic.setTextSize(13);
+        settingsSegBasic.setSingleLine(true);
+        settingsSegBasic.setOnClickListener(v -> showSettingsPage(0));
+        LinearLayout.LayoutParams segLp =
+                new LinearLayout.LayoutParams(dp(72), dp(48));
+        segLp.rightMargin = dp(6);
+        settingsHeader.addView(settingsSegBasic, segLp);
+        settingsSegMcp = secondaryButton("MCP");
+        settingsSegMcp.setTextSize(13);
+        settingsSegMcp.setSingleLine(true);
+        settingsSegMcp.setContentDescription("MCP接続の設定");
+        settingsSegMcp.setOnClickListener(v -> showSettingsPage(1));
+        LinearLayout.LayoutParams segLp2 =
+                new LinearLayout.LayoutParams(dp(72), dp(48));
+        segLp2.rightMargin = dp(8);
+        settingsHeader.addView(settingsSegMcp, segLp2);
+        Button closeSettingsButton = secondaryButton("✕ 閉じる");
+        closeSettingsButton.setTextSize(13);
+        closeSettingsButton.setSingleLine(true);
+        closeSettingsButton.setOnClickListener(v -> closeSettings());
+        settingsHeader.addView(closeSettingsButton,
+                new LinearLayout.LayoutParams(dp(104), dp(48)));
+        settingsRoot.addView(settingsHeader);
+        buildSettingsSection(settingsRoot);
+        settingsPage = settingsRoot;
+        settingsPage.setVisibility(settingsOpen ? View.VISIBLE : View.GONE);
+
+        // Overlay panel swaps the centre; transport stays fixed below.
+        LinearLayout overlayRoot = new LinearLayout(this);
+        overlayRoot.setOrientation(LinearLayout.VERTICAL);
+        overlayRoot.setBackground(Material.faceplate(t, density(), dp(4)));
+        overlayRoot.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout overlayHeader = new LinearLayout(this);
+        overlayHeader.setOrientation(LinearLayout.HORIZONTAL);
+        overlayHeader.setGravity(Gravity.CENTER_VERTICAL);
+        overlayTitle = tabHeader("");
+        overlayHeader.addView(overlayTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button closeOverlayButton = secondaryButton("✕ 閉じる");
+        closeOverlayButton.setTextSize(13);
+        closeOverlayButton.setSingleLine(true);
+        closeOverlayButton.setOnClickListener(v -> closeOverlay());
+        overlayHeader.addView(closeOverlayButton,
+                new LinearLayout.LayoutParams(dp(104), dp(48)));
+        overlayRoot.addView(overlayHeader);
+        overlayContainer = new LinearLayout(this);
+        overlayContainer.setOrientation(LinearLayout.VERTICAL);
+        overlayRoot.addView(overlayContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        overlayPage = overlayRoot;
+        overlayPage.setVisibility(View.GONE);
+
+        // Shell: header, centre (studio / panels), fixed transport.
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(Color.TRANSPARENT);
+        topBarLayout = buildTopBar();
+        outer.addView(topBarLayout);
+        FrameLayout content = new FrameLayout(this);
+        content.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(overlayPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(settingsPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        outer.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        transportLayout = buildTransport();
+        outer.addView(transportLayout);
+
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackground(groundBg());
+        shell.addView(outer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyWindowInsets(shell);
+        return shell;
     }
 
-    private void animateIn(LinearLayout root) {
-        for (int i = 0; i < root.getChildCount(); i++) {
-            View child = root.getChildAt(i);
-            child.setAlpha(0f);
-            child.setTranslationY(dp(18));
-            child.animate().alpha(1f).translationY(0f)
-                    .setStartDelay(i * 45L).setDuration(420)
-                    .setInterpolator(new DecelerateInterpolator()).start();
+    /**
+     * Master panel: auto-mix first (the HanautAI way), then manual
+     * master bus, trim entry (waveform handles, not seconds), title.
+     */
+    private LinearLayout buildMasterPanel(Themes.Theme t) {
+        // Height budget (detail area 485dp): auto-mix 52 + section 32
+        // + two stacked toggles 96 + three sliders 144 + trim section
+        // (range folded into the label) 32 + trim keys 48 + title 48
+        // = 452dp. Nothing clips at the panel bottom.
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout autoRow = new LinearLayout(this);
+        autoRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button autoMixButton = primaryButton("おまかせミックス");
+        autoMixButton.setTextSize(15);
+        autoMixButton.setSingleLine(true);
+        autoMixButton.setContentDescription(
+                "全トラックを解析して役割別にバランスと効果を自動調整");
+        autoMixButton.setOnClickListener(v -> onAutoMix());
+        autoRow.addView(autoMixButton, new LinearLayout.LayoutParams(
+                0, dp(52), 1f));
+        Button masteringButton = secondaryButton("マスタリング");
+        masteringButton.setTextSize(13);
+        masteringButton.setSingleLine(true);
+        masteringButton.setContentDescription(
+                "AIマスタリングとリファレンス合わせ");
+        masteringButton.setOnClickListener(v -> showMasteringDialog());
+        LinearLayout.LayoutParams masteringLp =
+                new LinearLayout.LayoutParams(dp(124), dp(52));
+        masteringLp.leftMargin = dp(8);
+        autoRow.addView(masteringButton, masteringLp);
+        panel.addView(autoRow);
+        panel.addView(sectionLabel("マスター"));
+        CheckBox loudnessBox = new CheckBox(this);
+        loudnessBox.setText("ラウドネス正規化（目標はマスタリングで変更）");
+        loudnessBox.setSingleLine(true);
+        loudnessBox.setChecked(master.loudness);
+        styleToggle(loudnessBox);
+        loudnessBox.setOnCheckedChangeListener((b, checked) -> {
+            master.loudness = checked;
+            if (checked) master.limiter = true;
+            scheduleRender();
+        });
+        panel.addView(loudnessBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        CheckBox normalizeBox = new CheckBox(this);
+        normalizeBoxRef = normalizeBox;
+        normalizeBox.setText("音量正規化 -1dB");
+        normalizeBox.setSingleLine(true);
+        normalizeBox.setChecked(master.normalize);
+        styleToggle(normalizeBox);
+        normalizeBox.setOnCheckedChangeListener((b, checked) -> {
+            master.normalize = checked;
+            scheduleRender();
+        });
+        panel.addView(normalizeBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        panel.addView(sliderRow("グルーコンプ", 0, 100,
+                (int) Math.round(master.glue * 100),
+                v -> v + "%",
+                v -> { master.glue = v / 100.0; scheduleRender(); }));
+        panel.addView(sliderRow("フェードイン", 0, 50,
+                (int) Math.round(master.fadeInSec * 10),
+                v -> String.format(Locale.US, "%.1f秒", v / 10.0),
+                v -> { master.fadeInSec = v / 10.0; scheduleRender(); }));
+        panel.addView(sliderRow("フェードアウト", 0, 50,
+                (int) Math.round(master.fadeOutSec * 10),
+                v -> String.format(Locale.US, "%.1f秒", v / 10.0),
+                v -> { master.fadeOutSec = v / 10.0; scheduleRender(); }));
+        trimLabel = sectionLabel("トリミング");
+        panel.addView(trimLabel);
+        LinearLayout trimRow = new LinearLayout(this);
+        trimRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button trimButton = secondaryButton("波形でトリミング");
+        trimButton.setTextSize(14);
+        trimButton.setSingleLine(true);
+        trimButton.setContentDescription("波形のハンドルで範囲を指定");
+        trimButton.setOnClickListener(v -> enterTrimMode());
+        trimRow.addView(trimButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        Button silenceButton = secondaryButton("無音カット");
+        silenceButton.setTextSize(13);
+        silenceButton.setSingleLine(true);
+        silenceButton.setContentDescription("無音を自動カットしてトリミングに反映");
+        silenceButton.setOnClickListener(v -> onSilenceCut());
+        LinearLayout.LayoutParams silenceLp =
+                new LinearLayout.LayoutParams(dp(118), dp(48));
+        silenceLp.leftMargin = dp(8);
+        trimRow.addView(silenceButton, silenceLp);
+        panel.addView(trimRow);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.setPadding(0, dp(8), 0, 0);
+        TextView titleName = new TextView(this);
+        titleName.setText("タイトル");
+        titleName.setTextSize(13);
+        titleName.setTypeface(Typeface.DEFAULT_BOLD);
+        titleName.setTextColor(t.text);
+        titleName.setSingleLine(true);
+        titleRow.addView(titleName, new LinearLayout.LayoutParams(
+                dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
+        titleInput = new EditText(this);
+        titleInput.setHint("曲名など（動画に入ります）");
+        titleInput.setSingleLine(true);
+        titleInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        titleInput.setText(titleText);
+        titleInput.setTextColor(t.text);
+        titleInput.setHintTextColor(t.muted);
+        titleInput.setBackground(inputBg());
+        titleInput.setPadding(dp(14), dp(10), dp(14), dp(10));
+        titleInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                titleText = s.toString();
+                if (!loadingProject) markDirty();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        titleRow.addView(titleInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        panel.addView(titleRow);
+        updateTrimLabel();
+        return panel;
+    }
+
+    private void onAutoMix() {
+        if (tracks.isEmpty()) {
+            toast("先に録音か取り込みをしてください");
+            return;
         }
+        AutoMix.Result result = AutoMix.apply(tracks, master);
+        if (result == null) {
+            toast("音のあるトラックがありません");
+            return;
+        }
+        // Rebuild the master panel so toggles/sliders show new values.
+        LinearLayout fresh = buildMasterPanel(theme());
+        if (editPanelLayout.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) editPanelLayout.getParent();
+            int index = parent.indexOfChild(editPanelLayout);
+            parent.removeView(editPanelLayout);
+            editPanelLayout = fresh;
+            parent.addView(fresh, index);
+        } else {
+            editPanelLayout = fresh;
+        }
+        rebuildTrackUi();
+        scheduleRender();
+        setStatusText(result.summary);
+        toast(result.summary);
+    }
+
+    /** Trim bar shown under the LCD while trimming (lanes hidden). */
+    private View buildTrimBar() {
+        Themes.Theme t = theme();
+        trimBarLayout = new LinearLayout(this);
+        trimBarLayout.setOrientation(LinearLayout.VERTICAL);
+        trimBarLayout.setVisibility(View.GONE);
+        trimRangeLabel = new TextView(this);
+        trimRangeLabel.setTextSize(14);
+        trimRangeLabel.setTypeface(Typeface.MONOSPACE);
+        trimRangeLabel.setTextColor(t.text);
+        trimRangeLabel.setGravity(Gravity.CENTER);
+        trimRangeLabel.setPadding(0, dp(8), 0, dp(4));
+        trimBarLayout.addView(trimRangeLabel);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button preview = secondaryButton("▶ 試聴");
+        preview.setTextSize(14);
+        preview.setContentDescription("トリミング範囲を試聴");
+        preview.setOnClickListener(v -> {
+            int[] trim = currentTrimFrames();
+            seekTo(trim[0]);
+            if (!playing) startPlayback();
+            updateControls();
+        });
+        row.addView(preview, new LinearLayout.LayoutParams(0, dp(52), 1f));
+        Button cancel = secondaryButton("取消");
+        cancel.setTextSize(14);
+        cancel.setOnClickListener(v -> exitTrimMode(false));
+        LinearLayout.LayoutParams cancelLp =
+                new LinearLayout.LayoutParams(0, dp(52), 1f);
+        cancelLp.leftMargin = dp(8);
+        row.addView(cancel, cancelLp);
+        Button apply = primaryButton("適用");
+        apply.setTextSize(15);
+        apply.setOnClickListener(v -> exitTrimMode(true));
+        LinearLayout.LayoutParams applyLp =
+                new LinearLayout.LayoutParams(0, dp(52), 1.2f);
+        applyLp.leftMargin = dp(8);
+        row.addView(apply, applyLp);
+        trimBarLayout.addView(row);
+        return trimBarLayout;
+    }
+
+    private void enterTrimMode() {
+        if (tracks.isEmpty() || timelineFrames() <= 0) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        closeOverlay();
+        trimMode = true;
+        trimBackupStart = trimStartPermille;
+        trimBackupEnd = trimEndPermille;
+        waveform.setMode(WaveformView.Mode.TRIM);
+        float total = Math.max(1, timelineFrames());
+        int[] trim = currentTrimFrames();
+        waveform.setTrim(trim[0] / total, trim[1] / total);
+        if (laneAreaLayout != null) laneAreaLayout.setVisibility(View.GONE);
+        trimBarLayout.setVisibility(View.VISIBLE);
+        updateTrimRangeLabel();
+        setStatusText("ハンドルをドラッグ");
+    }
+
+    private void exitTrimMode(boolean apply) {
+        if (!trimMode) return;
+        trimMode = false;
+        if (!apply) {
+            trimStartPermille = trimBackupStart;
+            trimEndPermille = trimBackupEnd;
+        } else {
+            // Enforce minimum length 0.1 s.
+            int total = Math.max(1, timelineFrames());
+            int minPermille = Math.max(1,
+                    (int) Math.round(1000.0 * (SAMPLE_RATE / 10) / total));
+            if (trimEndPermille - trimStartPermille < minPermille) {
+                trimEndPermille = Math.min(1000, trimStartPermille + minPermille);
+                trimStartPermille = Math.max(0, trimEndPermille - minPermille);
+            }
+            markDirty();
+        }
+        waveform.setMode(WaveformView.Mode.WAVE);
+        if (laneAreaLayout != null) laneAreaLayout.setVisibility(View.VISIBLE);
+        trimBarLayout.setVisibility(View.GONE);
+        if (mixPcm != null) refreshWaveformForMix();
+        int[] trim = currentTrimFrames();
+        if (playPosFrames < trim[0] || playPosFrames >= trim[1]) {
+            seekTo(trim[0]);
+        }
+        updateTrimLabel();
+        updateTimeLabel();
+        updateControls();
+    }
+
+    private void updateTrimRangeLabel() {
+        if (trimRangeLabel == null) return;
+        int[] trim = currentTrimFrames();
+        trimRangeLabel.setText(WaveMath.formatTime(trim[0] / (double) SAMPLE_RATE)
+                + " 〜 " + WaveMath.formatTime(trim[1] / (double) SAMPLE_RATE)
+                + "（" + WaveMath.formatTime(
+                        (trim[1] - trim[0]) / (double) SAMPLE_RATE) + "）");
+    }
+
+    /**
+     * Edit controls in the thumb zone. Edit is a full-screen mode:
+     * header, time row, level meter and the studio transport hide so
+     * the pitch grid gets the height, and this bar carries everything
+     * editing needs. Two pages (correction / selected note) plus a
+     * fixed edit transport row. Every key is 48dp or taller.
+     */
+    private View buildEditBar() {
+        Themes.Theme t = theme();
+        editBarLayout = new LinearLayout(this);
+        editBarLayout.setOrientation(LinearLayout.VERTICAL);
+        editBarLayout.setVisibility(View.GONE);
+        editBarLayout.setPadding(0, dp(6), 0, 0);
+
+        // Segment + readout + close.
+        LinearLayout segRow = new LinearLayout(this);
+        segRow.setOrientation(LinearLayout.HORIZONTAL);
+        segRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        seg.setBackground(Material.channel(t, density(), dp(4)));
+        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        editSegCorrect = new Button(this);
+        editSegCorrect.setText("補正");
+        editSegCorrect.setTextSize(13);
+        editSegCorrect.setPadding(0, 0, 0, 0);
+        editSegCorrect.setAllCaps(false);
+        flatButton(editSegCorrect);
+        editSegCorrect.setOnClickListener(v -> showEditPage(0));
+        addPressMotion(editSegCorrect);
+        seg.addView(editSegCorrect, new LinearLayout.LayoutParams(
+                dp(64), dp(44)));
+        editSegNote = new Button(this);
+        editSegNote.setText("音符");
+        editSegNote.setTextSize(13);
+        editSegNote.setPadding(0, 0, 0, 0);
+        editSegNote.setAllCaps(false);
+        flatButton(editSegNote);
+        editSegNote.setOnClickListener(v -> showEditPage(1));
+        addPressMotion(editSegNote);
+        seg.addView(editSegNote, new LinearLayout.LayoutParams(
+                dp(64), dp(44)));
+        editSegFinish = new Button(this);
+        editSegFinish.setText("仕上げ");
+        editSegFinish.setTextSize(13);
+        editSegFinish.setPadding(0, 0, 0, 0);
+        editSegFinish.setAllCaps(false);
+        flatButton(editSegFinish);
+        editSegFinish.setOnClickListener(v -> showEditPage(2));
+        addPressMotion(editSegFinish);
+        seg.addView(editSegFinish, new LinearLayout.LayoutParams(
+                dp(64), dp(44)));
+        segRow.addView(seg);
+        editReadout = new TextView(this);
+        editReadout.setTextSize(17);
+        editReadout.setTypeface(Typeface.create(
+                Typeface.MONOSPACE, Typeface.BOLD));
+        editReadout.setTextColor(t.text);
+        editReadout.setGravity(Gravity.CENTER);
+        editReadout.setSingleLine(true);
+        segRow.addView(editReadout, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button closeEdit = primaryButton("完了");
+        closeEdit.setTextSize(14);
+        closeEdit.setContentDescription("編集を終えてスタジオへ戻る");
+        closeEdit.setOnClickListener(v -> exitEditMode());
+        segRow.addView(closeEdit, new LinearLayout.LayoutParams(
+                dp(64), dp(48)));
+        editBarLayout.addView(segRow);
+
+        // ---- Page 0: correction (auto first, harmony one tap away).
+        editPageCorrect = new LinearLayout(this);
+        editPageCorrect.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout crow1 = editRow();
+        editKeyButton = secondaryButton("キー判定中…");
+        editKeyButton.setTextSize(13);
+        editKeyButton.setContentDescription("キーとスケール。押すと変更");
+        editKeyButton.setOnClickListener(v -> showKeyScaleDialog());
+        crow1.addView(editKeyButton, weightedLp(0));
+        Button correctButton = primaryButton("自動補正");
+        correctButton.setTextSize(16);
+        correctButton.setContentDescription("スケールに吸着してピッチ補正");
+        correctButton.setOnClickListener(v -> applyPitchEdit(true));
+        crow1.addView(correctButton, weightedLp(dp(8)));
+        editAbButton = secondaryButton("原音");
+        editAbButton.setTextSize(13);
+        editAbButton.setContentDescription("原音と補正後の聴き比べ");
+        editAbButton.setOnClickListener(v -> togglePitchAb());
+        crow1.addView(editAbButton, weightedLp(dp(8)));
+        editPageCorrect.addView(crow1);
+
+        LinearLayout crow2 = editRow();
+        TextView strengthLabel = silkLabel("強さ");
+        crow2.addView(strengthLabel, new LinearLayout.LayoutParams(
+                dp(40), ViewGroup.LayoutParams.WRAP_CONTENT));
+        String[] strengthNames = {"弱 50%", "中 75%", "強 90%"};
+        double[] strengthValues = {0.5, 0.75, 0.9};
+        for (int i = 0; i < 3; i++) {
+            final double value = strengthValues[i];
+            Button b = secondaryButton(strengthNames[i]);
+            b.setTextSize(13);
+            b.setOnClickListener(v -> {
+                editCorrection = value;
+                updateEditBarState();
+            });
+            editStrengthButtons[i] = b;
+            crow2.addView(b, weightedLp(i == 0 ? 0 : dp(6)));
+        }
+        editInfoLabel = new TextView(this);
+        editInfoLabel.setTextSize(13);
+        editInfoLabel.setTypeface(Typeface.MONOSPACE);
+        editInfoLabel.setTextColor(t.muted);
+        editInfoLabel.setGravity(Gravity.END);
+        editInfoLabel.setSingleLine(true);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                dp(92), ViewGroup.LayoutParams.WRAP_CONTENT);
+        infoLp.leftMargin = dp(6);
+        crow2.addView(editInfoLabel, infoLp);
+        editPageCorrect.addView(crow2);
+
+        LinearLayout crow3 = editRow();
+        Button harmony = secondaryButton("ハモリ");
+        harmony.setTextSize(13);
+        harmony.setContentDescription("ハモリレーンを生成");
+        harmony.setOnClickListener(v -> showHarmonyDialog());
+        crow3.addView(harmony, weightedLp(0));
+        Button guideAlign = secondaryButton("ガイド整列");
+        guideAlign.setTextSize(13);
+        guideAlign.setSingleLine(true);
+        guideAlign.setContentDescription("ガイドレーンの音符位置に自動でそろえる");
+        guideAlign.setOnClickListener(v -> alignToGuide());
+        crow3.addView(guideAlign, weightedLp(dp(8)));
+        Button midiKey = secondaryButton("MIDI");
+        midiKey.setTextSize(13);
+        midiKey.setSingleLine(true);
+        midiKey.setContentDescription("音符をMIDIファイルに書き出す");
+        midiKey.setOnClickListener(v -> exportMidi());
+        crow3.addView(midiKey, weightedLp(dp(8)));
+        Button undoCorrect = secondaryButton("取り消し");
+        undoCorrect.setTextSize(13);
+        undoCorrect.setContentDescription("直前の編集を取り消す");
+        undoCorrect.setOnClickListener(v -> undoEditStep());
+        LinearLayout.LayoutParams undoCLp = new LinearLayout.LayoutParams(
+                0, dp(52), 1.2f);
+        undoCLp.leftMargin = dp(8);
+        crow3.addView(undoCorrect, undoCLp);
+        editPageCorrect.addView(crow3);
+        editBarLayout.addView(editPageCorrect);
+
+        // ---- Page 1: selected note, big keys only.
+        editPageNote = new LinearLayout(this);
+        editPageNote.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout nrow1 = editRow();
+        Button prevNote = secondaryButton("◀ 前");
+        prevNote.setTextSize(14);
+        prevNote.setContentDescription("前の音符");
+        prevNote.setOnClickListener(v -> stepBlob(-1));
+        nrow1.addView(prevNote, weightedLp(0));
+        Button downSemi = secondaryButton("−半音");
+        downSemi.setTextSize(14);
+        downSemi.setOnClickListener(v -> nudgeBlob(-1, 0));
+        nrow1.addView(downSemi, weightedLp(dp(8)));
+        Button upSemi = secondaryButton("+半音");
+        upSemi.setTextSize(14);
+        upSemi.setOnClickListener(v -> nudgeBlob(1, 0));
+        nrow1.addView(upSemi, weightedLp(dp(8)));
+        Button nextNote = secondaryButton("次 ▶");
+        nextNote.setTextSize(14);
+        nextNote.setContentDescription("次の音符");
+        nextNote.setOnClickListener(v -> stepBlob(1));
+        nrow1.addView(nextNote, weightedLp(dp(8)));
+        editPageNote.addView(nrow1);
+
+        LinearLayout nrow2 = editRow();
+        Button downCent = secondaryButton("−10¢");
+        downCent.setTextSize(14);
+        downCent.setOnClickListener(v -> nudgeBlob(0, -10));
+        nrow2.addView(downCent, weightedLp(0));
+        Button upCent = secondaryButton("+10¢");
+        upCent.setTextSize(14);
+        upCent.setOnClickListener(v -> nudgeBlob(0, 10));
+        nrow2.addView(upCent, weightedLp(dp(8)));
+        Button splitNote = secondaryButton("分割");
+        splitNote.setTextSize(14);
+        splitNote.setContentDescription("選択音符を再生位置か中央で分割");
+        splitNote.setOnClickListener(v -> splitSelectedBlob());
+        nrow2.addView(splitNote, weightedLp(dp(8)));
+        editMuteButton = secondaryButton("無音化");
+        editMuteButton.setTextSize(14);
+        editMuteButton.setOnClickListener(v -> toggleMuteBlob());
+        nrow2.addView(editMuteButton, weightedLp(dp(8)));
+        editPageNote.addView(nrow2);
+
+        LinearLayout nrow3 = editRow();
+        Button audition = secondaryButton("選択を再生");
+        audition.setTextSize(13);
+        audition.setContentDescription("選択音符だけ再生");
+        audition.setOnClickListener(v -> auditionBlob(selectedBlob));
+        nrow3.addView(audition, weightedLp(0));
+        editLoopButton = secondaryButton("選択ループ");
+        editLoopButton.setTextSize(13);
+        editLoopButton.setOnClickListener(v -> toggleEditLoop());
+        nrow3.addView(editLoopButton, weightedLp(dp(8)));
+        Button undoNote = secondaryButton("取り消し");
+        undoNote.setTextSize(13);
+        undoNote.setOnClickListener(v -> undoEditStep());
+        nrow3.addView(undoNote, weightedLp(dp(8)));
+        editPageNote.addView(nrow3);
+        editBarLayout.addView(editPageNote);
+
+        // ---- Page 2: finish (Flex-Tune, note timing, guide, MIDI).
+        editPageFinish = new LinearLayout(this);
+        editPageFinish.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout frow1 = editRow();
+        TextView flexLabel = silkLabel("自然さ");
+        frow1.addView(flexLabel, new LinearLayout.LayoutParams(
+                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+        String[] flexNames = {"弱", "中", "強"};
+        double[] flexValues = {0.0, 0.5, 1.0};
+        for (int i = 0; i < 3; i++) {
+            final double value = flexValues[i];
+            Button b = secondaryButton(flexNames[i]);
+            b.setTextSize(13);
+            b.setContentDescription(
+                    "自然さ（合っている音は補正を弱める）" + flexNames[i]);
+            b.setOnClickListener(v -> {
+                editFlexTune = value;
+                updateEditBarState();
+            });
+            editFlexButtons[i] = b;
+            frow1.addView(b, weightedLp(dp(6)));
+        }
+        editPageFinish.addView(frow1);
+        LinearLayout frow2 = editRow();
+        Button earlier = secondaryButton("音符を前へ");
+        earlier.setTextSize(13);
+        earlier.setSingleLine(true);
+        earlier.setOnClickListener(v -> nudgeBlobTiming(-0.01, 1));
+        frow2.addView(earlier, weightedLp(0));
+        Button later = secondaryButton("音符を後ろへ");
+        later.setTextSize(13);
+        later.setSingleLine(true);
+        later.setOnClickListener(v -> nudgeBlobTiming(0.01, 1));
+        frow2.addView(later, weightedLp(dp(8)));
+        Button shorter = secondaryButton("短く");
+        shorter.setTextSize(13);
+        shorter.setOnClickListener(v -> nudgeBlobTiming(0, 0.95));
+        frow2.addView(shorter, weightedLp(dp(8)));
+        Button longer = secondaryButton("長く");
+        longer.setTextSize(13);
+        longer.setOnClickListener(v -> nudgeBlobTiming(0, 1.05));
+        frow2.addView(longer, weightedLp(dp(8)));
+        editPageFinish.addView(frow2);
+        LinearLayout frow3 = editRow();
+        Button guide2 = secondaryButton("ガイド整列");
+        guide2.setTextSize(13);
+        guide2.setSingleLine(true);
+        guide2.setOnClickListener(v -> alignToGuide());
+        frow3.addView(guide2, weightedLp(0));
+        Button timingReset = secondaryButton("タイミング取消");
+        timingReset.setTextSize(13);
+        timingReset.setSingleLine(true);
+        timingReset.setOnClickListener(v -> resetBlobTiming());
+        frow3.addView(timingReset, weightedLp(dp(8)));
+        Button undoFinish = secondaryButton("取り消し");
+        undoFinish.setTextSize(13);
+        undoFinish.setOnClickListener(v -> undoEditStep());
+        frow3.addView(undoFinish, weightedLp(dp(8)));
+        editPageFinish.addView(frow3);
+        editBarLayout.addView(editPageFinish);
+
+        // ---- Edit transport: play, zoom, fit, follow.
+        LinearLayout trow = editRow();
+        editPlayButton = primaryButton("▶ 再生");
+        editPlayButton.setTextSize(15);
+        editPlayButton.setOnClickListener(v -> {
+            editRangeActive = false;
+            editRangeLoop = false;
+            onPlayButton();
+            updateEditBarState();
+        });
+        trow.addView(editPlayButton, new LinearLayout.LayoutParams(
+                0, dp(54), 1.3f));
+        Button zoomOut = secondaryButton("縮小");
+        zoomOut.setTextSize(13);
+        zoomOut.setContentDescription("タイムラインを縮小");
+        zoomOut.setOnClickListener(v -> {
+            waveform.zoomEdit(0.5);
+            updateEditBarState();
+        });
+        trow.addView(zoomOut, editKeyLp());
+        Button zoomIn = secondaryButton("拡大");
+        zoomIn.setTextSize(13);
+        zoomIn.setContentDescription("タイムラインを拡大");
+        zoomIn.setOnClickListener(v -> {
+            waveform.zoomEdit(2.0);
+            updateEditBarState();
+        });
+        trow.addView(zoomIn, editKeyLp());
+        Button fit = secondaryButton("全体");
+        fit.setTextSize(13);
+        fit.setContentDescription("全体表示");
+        fit.setOnClickListener(v -> {
+            waveform.fitEdit();
+            updateEditBarState();
+        });
+        trow.addView(fit, editKeyLp());
+        editFollowButton = secondaryButton("追従");
+        editFollowButton.setTextSize(12);
+        editFollowButton.setSingleLine(true);
+        editFollowButton.setContentDescription("再生位置に追従");
+        editFollowButton.setOnClickListener(v -> {
+            waveform.setFollowPlayhead(!waveform.isFollowPlayhead());
+            updateEditBarState();
+        });
+        trow.addView(editFollowButton, editKeyLp());
+        editBarLayout.addView(trow);
+        showEditPage(0);
+        return editBarLayout;
+    }
+
+    private LinearLayout editRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, 0);
+        return row;
+    }
+
+    private LinearLayout.LayoutParams editKeyLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                dp(56), dp(54));
+        lp.leftMargin = dp(8);
+        return lp;
+    }
+
+    private void showEditPage(int page) {
+        editPage = page;
+        if (editPageCorrect != null) {
+            editPageCorrect.setVisibility(
+                    page == 0 ? View.VISIBLE : View.GONE);
+        }
+        if (editPageNote != null) {
+            editPageNote.setVisibility(
+                    page == 1 ? View.VISIBLE : View.GONE);
+        }
+        if (editPageFinish != null) {
+            editPageFinish.setVisibility(
+                    page == 2 ? View.VISIBLE : View.GONE);
+        }
+        updateEditBarState();
+    }
+
+    /** Refresh segment, strength, follow/loop/play and readout states. */
+    private void updateEditBarState() {
+        Themes.Theme t = theme();
+        if (editSegCorrect != null) {
+            editSegCorrect.setBackground(chipBg(editPage == 0));
+            editSegCorrect.setTextColor(buttonTextColors(
+                    editPage == 0 ? t.onInk : t.keyText));
+            flatButton(editSegCorrect);
+        }
+        if (editSegNote != null) {
+            editSegNote.setBackground(chipBg(editPage == 1));
+            editSegNote.setTextColor(buttonTextColors(
+                    editPage == 1 ? t.onInk : t.keyText));
+            flatButton(editSegNote);
+        }
+        if (editSegFinish != null) {
+            editSegFinish.setBackground(chipBg(editPage == 2));
+            editSegFinish.setTextColor(buttonTextColors(
+                    editPage == 2 ? t.onInk : t.keyText));
+            flatButton(editSegFinish);
+        }
+        double[] flexValues = {0.0, 0.5, 1.0};
+        for (int i = 0; i < editFlexButtons.length; i++) {
+            Button b = editFlexButtons[i];
+            if (b == null) continue;
+            boolean on = Math.abs(editFlexTune - flexValues[i]) < 0.01;
+            b.setBackground(chipBg(on));
+            b.setTextColor(buttonTextColors(on ? t.onInk : t.keyText));
+            flatButton(b);
+        }
+        double[] values = {0.5, 0.75, 0.9};
+        for (int i = 0; i < editStrengthButtons.length; i++) {
+            Button b = editStrengthButtons[i];
+            if (b == null) continue;
+            boolean on = Math.abs(editCorrection - values[i]) < 0.01;
+            b.setBackground(chipBg(on));
+            b.setTextColor(buttonTextColors(on ? t.onInk : t.keyText));
+            flatButton(b);
+        }
+        if (editFollowButton != null && waveform != null) {
+            boolean on = waveform.isFollowPlayhead();
+            editFollowButton.setText(on ? "追従中" : "追従");
+            editFollowButton.setBackground(chipBg(on));
+            editFollowButton.setTextColor(buttonTextColors(
+                    on ? t.onInk : t.keyText));
+            flatButton(editFollowButton);
+        }
+        if (editLoopButton != null) {
+            editLoopButton.setBackground(chipBg(editRangeLoop));
+            editLoopButton.setTextColor(buttonTextColors(
+                    editRangeLoop ? t.onInk : t.keyText));
+            flatButton(editLoopButton);
+        }
+        if (editMuteButton != null) {
+            boolean muted = selectedBlob != null && selectedBlob.muted;
+            editMuteButton.setText(muted ? "無音中" : "無音化");
+            editMuteButton.setBackground(chipBg(muted));
+            editMuteButton.setTextColor(buttonTextColors(
+                    muted ? t.onInk : t.keyText));
+            flatButton(editMuteButton);
+        }
+        if (editPlayButton != null) {
+            editPlayButton.setText(playing ? "❚❚ 停止" : "▶ 再生");
+        }
+        updateEditReadout();
+    }
+
+    private void updateEditReadout() {
+        if (editReadout == null) return;
+        if (selectedBlob == null) {
+            Mixer.Track track = editTrack();
+            editReadout.setText(track == null ? "" : track.name);
+            return;
+        }
+        int cents = (int) Math.round(
+                (selectedBlob.rawMidi - selectedBlob.targetPitch()) * 100);
+        editReadout.setText(MusicTheory.midiToName(selectedBlob.targetMidi)
+                + (cents == 0 ? " ±0¢" : String.format(" %+d¢", cents))
+                + (selectedBlob.muted ? " 無音" : ""));
+    }
+
+    private View buildUndoBar() {
+        Themes.Theme t = theme();
+        undoBarLayout = new LinearLayout(this);
+        undoBarLayout.setOrientation(LinearLayout.HORIZONTAL);
+        undoBarLayout.setGravity(Gravity.CENTER_VERTICAL);
+        undoBarLayout.setBackground(Material.faceplate(t, density(), dp(3)));
+        undoBarLayout.setPadding(dp(12), dp(4), dp(8), dp(4));
+        undoBarLayout.setVisibility(View.GONE);
+        undoLabel = new TextView(this);
+        undoLabel.setTextSize(13);
+        undoLabel.setTextColor(t.text);
+        undoLabel.setSingleLine(true);
+        undoLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        undoBarLayout.addView(undoLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button undoButton = secondaryButton("戻す");
+        undoButton.setTextSize(14);
+        undoButton.setOnClickListener(v -> restoreDeletedLane());
+        undoBarLayout.addView(undoButton,
+                new LinearLayout.LayoutParams(dp(84), dp(48)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        undoBarLayout.setLayoutParams(lp);
+        return undoBarLayout;
+    }
+
+    // ---------------------------------------------------------- pitch edit
+
+    private Mixer.Track editTrack() {
+        if (selectedTrack < 0 || selectedTrack >= tracks.size()) return null;
+        return tracks.get(selectedTrack);
+    }
+
+    /** Synthetic detuned vocal melody so Edit can be tried without a take. */
+    private void addDemoVocalLane() {
+        if (tracks.size() >= MAX_TRACKS) {
+            toast("トラックは最大" + MAX_TRACKS + "本です");
+            return;
+        }
+        int[] notes = {60, 64, 67, 64, 69, 67, 64, 62,
+                60, 62, 64, 65, 67, 69, 67, 64, 62, 60};
+        int[] detune = {35, -42, 28, 12, -38, 45, -20, 30,
+                -15, 40, -35, 22, -48, 18, 38, -28, 25, -10};
+        double noteSec = 1.1;
+        double gapSec = 0.18;
+        int total = (int) ((noteSec + gapSec) * notes.length * SAMPLE_RATE);
+        short[] pcm = new short[total];
+        for (int n = 0; n < notes.length; n++) {
+            double freq = MusicTheory.midiToFreq(
+                    notes[n] + detune[n] / 100.0);
+            int start = (int) (n * (noteSec + gapSec) * SAMPLE_RATE);
+            int len = (int) (noteSec * SAMPLE_RATE);
+            double phase = 0;
+            for (int i = 0; i < len && start + i < total; i++) {
+                double t = i / (double) SAMPLE_RATE;
+                double vib = 1.0 + 0.006 * Math.sin(2 * Math.PI * 5.2 * t)
+                        * Math.min(1, t / 0.25);
+                phase += 2 * Math.PI * freq * vib / SAMPLE_RATE;
+                double env = Math.min(1, t / 0.06)
+                        * Math.min(1, (noteSec - t) / 0.12);
+                double v = Math.sin(phase) * 0.62
+                        + Math.sin(phase * 2) * 0.24
+                        + Math.sin(phase * 3) * 0.10
+                        + Math.sin(phase * 4) * 0.04;
+                pcm[start + i] = (short) Math.round(
+                        Math.max(-1, Math.min(1, v * env)) * 20000);
+            }
+        }
+        Mixer.Track demo = new Mixer.Track("デモボーカル", pcm);
+        demo.role = TrackRole.VOCAL;
+        tracks.add(demo);
+        selectedTrack = tracks.size() - 1;
+        rebuildTrackUi();
+        scheduleRender();
+        updateControls();
+        markDirty();
+        toast("デモボーカルを追加しました（編集を試せます）");
+    }
+
+    private void enterEditMode() {
+        Mixer.Track track = editTrack();
+        if (track == null) {
+            toast("先にトラックを選んでください");
+            return;
+        }
+        if (!TrackRole.isVocalLike(track.role)) {
+            toast("「" + track.name + "」は" + TrackRole.label(track.role)
+                    + "レーンなのでピッチ補正しません（役割はトラック調整で変更）");
+            return;
+        }
+        closeOverlay();
+        closeSettings();
+        editMode = true;
+        editUndoStack.clear();
+        selectedBlob = null;
+        editRangeActive = false;
+        editRangeLoop = false;
+        waveform.setMode(WaveformView.Mode.EDIT);
+        // Full-screen edit: everything not editing hides so the
+        // pitch grid gets the height and the thumb zone is all edit.
+        if (laneAreaLayout != null) laneAreaLayout.setVisibility(View.GONE);
+        if (topBarLayout != null) topBarLayout.setVisibility(View.GONE);
+        if (timeRowLayout != null) timeRowLayout.setVisibility(View.GONE);
+        if (levelBar != null) levelBar.setVisibility(View.GONE);
+        if (transportLayout != null) {
+            transportLayout.setVisibility(View.GONE);
+        }
+        editBarLayout.setVisibility(View.VISIBLE);
+        showEditPage(0);
+        if (editReadout != null) editReadout.setText("解析中…");
+        analyzeForEdit(track);
+    }
+
+    private void exitEditMode() {
+        if (!editMode) return;
+        editMode = false;
+        editRangeActive = false;
+        editRangeLoop = false;
+        waveform.setMode(WaveformView.Mode.WAVE);
+        if (laneAreaLayout != null) laneAreaLayout.setVisibility(View.VISIBLE);
+        if (topBarLayout != null) topBarLayout.setVisibility(View.VISIBLE);
+        if (timeRowLayout != null) timeRowLayout.setVisibility(View.VISIBLE);
+        if (levelBar != null) levelBar.setVisibility(View.VISIBLE);
+        if (transportLayout != null) {
+            transportLayout.setVisibility(View.VISIBLE);
+        }
+        editBarLayout.setVisibility(View.GONE);
+        if (mixPcm != null) refreshWaveformForMix();
+        updateControls();
+    }
+
+    private void updateEditInfo(String text) {
+        if (editInfoLabel != null) editInfoLabel.setText(text);
+        setStatusText(text);
+    }
+
+    private void analyzeForEdit(Mixer.Track track) {
+        short[] source = editOriginals.getOrDefault(track, track.pcm);
+        PitchEdit.Analysis cached = editAnalyses.get(track);
+        if (cached != null) {
+            showEditAnalysis(track, cached);
+            return;
+        }
+        if (editAnalyzing) return;
+        editAnalyzing = true;
+        new Thread(() -> {
+            PitchEdit.Analysis analysis = PitchEdit.analyze(
+                    source, SAMPLE_RATE, editKeyRoot, editScale);
+            MusicTheory.KeyResult key = MusicTheory.detectKey(analysis.blobs);
+            handler.post(() -> {
+                editAnalyzing = false;
+                if (key.confidence > 0.3) {
+                    editKeyRoot = key.keyRoot;
+                    editScale = key.scale;
+                    PitchEdit.resnap(analysis, editKeyRoot, editScale);
+                }
+                editAnalyses.put(track, analysis);
+                if (editMode && editTrack() == track) {
+                    showEditAnalysis(track, analysis);
+                }
+            });
+        }, "pitch-edit-analyze").start();
+    }
+
+    private void showEditAnalysis(Mixer.Track track, PitchEdit.Analysis analysis) {
+        waveform.setEditData(analysis.blobs, analysis.frames,
+                analysis.duration, editKeyRoot, editScale);
+        waveform.setPlayFraction(playPosFrames
+                / (float) Math.max(1, timelineFrames()));
+        if (editKeyButton != null) {
+            editKeyButton.setText("キー " + MusicTheory.NOTE_NAMES[editKeyRoot]
+                    + " " + editScale.label);
+        }
+        boolean applied = editProcessed.containsKey(track)
+                && track.pcm == editProcessed.get(track);
+        if (editAbButton != null) {
+            editAbButton.setText(applied ? "原音" : "補正後");
+            editAbButton.setVisibility(editProcessed.containsKey(track)
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (selectedBlob == null && !analysis.blobs.isEmpty()) {
+            selectedBlob = analysis.blobs.get(0);
+        }
+        waveform.setSelectedBlob(selectedBlob);
+        updateEditInfo("平均"
+                + Math.round(analysis.meanDeviationCents()) + "¢");
+        updateEditBarState();
+    }
+
+    private void showKeyScaleDialog() {
+        String[] roots = MusicTheory.NOTE_NAMES;
+        new AlertDialog.Builder(this)
+                .setTitle("キーの主音")
+                .setItems(roots, (d, which) -> {
+                    editKeyRoot = which;
+                    String[] scales = {"メジャー", "マイナー",
+                            "ハーモニックマイナー", "メジャーペンタ",
+                            "マイナーペンタ", "平調子", "クロマチック"};
+                    MusicTheory.Scale[] values = MusicTheory.Scale.values();
+                    new AlertDialog.Builder(this)
+                            .setTitle("スケール")
+                            .setItems(scales, (d2, which2) -> {
+                                editScale = values[which2];
+                                Mixer.Track track = editTrack();
+                                PitchEdit.Analysis analysis =
+                                        editAnalyses.get(track);
+                                if (analysis != null) {
+                                    PitchEdit.resnap(analysis, editKeyRoot,
+                                            editScale);
+                                    showEditAnalysis(track, analysis);
+                                }
+                            })
+                            .show();
+                })
+                .show();
+    }
+
+    /**
+     * Apply pitch correction (or a blob drag) non-destructively:
+     * original PCM is kept, processed PCM swaps in, A/B toggles.
+     */
+    private void applyPitchEdit(boolean fromButton) {
+        Mixer.Track track = editTrack();
+        if (track == null) return;
+        if (!TrackRole.isVocalLike(track.role)) {
+            toast("伴奏レーンにはピッチ補正をかけません");
+            return;
+        }
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null) {
+            analyzeForEdit(track);
+            toast("解析が終わったらもう一度押してください");
+            return;
+        }
+        short[] source = editOriginals.getOrDefault(track, track.pcm);
+        if (fromButton) pushEditUndo();
+        double strength = fromButton ? editCorrection : 1.0;
+        updateEditInfo("補正中…");
+        new Thread(() -> {
+            short[] processed = PitchEdit.synthesize(
+                    source, analysis, analysis.blobs, strength, 25,
+                    editFlexTune);
+            handler.post(() -> {
+                editOriginals.put(track, source);
+                editProcessed.put(track, processed);
+                track.pcm = processed;
+                track.pcmDirty = true;
+                rebuildTrackUi();
+                scheduleRender();
+                showEditAnalysis(track, analysis);
+                updateEditInfo("適用済"); toast("補正を適用しました（原音は保持）");
+            });
+        }, "pitch-edit-apply").start();
+    }
+
+    private void togglePitchAb() {
+        Mixer.Track track = editTrack();
+        if (track == null || !editProcessed.containsKey(track)) return;
+        boolean applied = track.pcm == editProcessed.get(track);
+        track.pcm = applied ? editOriginals.get(track) : editProcessed.get(track);
+        track.pcmDirty = true;
+        rebuildTrackUi();
+        scheduleRender();
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis != null) showEditAnalysis(track, analysis);
+        updateEditInfo(applied ? "原音" : "補正後");
+    }
+
+    /** Snapshot blobs + processed PCM before an edit step. */
+    private void pushEditUndo() {
+        Mixer.Track track = editTrack();
+        if (track == null) return;
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null) return;
+        EditSnapshot snap = new EditSnapshot();
+        snap.blobs = new java.util.ArrayList<>();
+        for (PitchEdit.Blob b : analysis.blobs) snap.blobs.add(b.copy());
+        snap.processed = editProcessed.get(track);
+        snap.applied = snap.processed != null
+                && track.pcm == snap.processed;
+        editUndoStack.push(snap);
+        while (editUndoStack.size() > 20) editUndoStack.removeLast();
+    }
+
+    private void undoEditStep() {
+        Mixer.Track track = editTrack();
+        if (track == null) return;
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null || editUndoStack.isEmpty()) {
+            // Fall back to removing the correction entirely.
+            if (editOriginals.containsKey(track)) {
+                track.pcm = editOriginals.get(track);
+                track.pcmDirty = true;
+                editProcessed.remove(track);
+                rebuildTrackUi();
+                scheduleRender();
+                if (analysis != null) showEditAnalysis(track, analysis);
+                updateEditInfo("取消済");
+            } else {
+                toast("取り消す編集がありません");
+            }
+            return;
+        }
+        EditSnapshot snap = editUndoStack.pop();
+        analysis.blobs = snap.blobs;
+        if (snap.processed != null) {
+            editProcessed.put(track, snap.processed);
+            track.pcm = snap.applied ? snap.processed
+                    : editOriginals.getOrDefault(track, track.pcm);
+        } else {
+            editProcessed.remove(track);
+            if (editOriginals.containsKey(track)) {
+                track.pcm = editOriginals.get(track);
+            }
+        }
+        track.pcmDirty = true;
+        selectedBlob = analysis.blobs.isEmpty() ? null
+                : analysis.blobs.get(0);
+        rebuildTrackUi();
+        scheduleRender();
+        showEditAnalysis(track, analysis);
+        updateEditInfo("取消済");
+    }
+
+    // ------------------------------------------------------ note editing
+
+    private void selectBlob(PitchEdit.Blob blob, boolean audition) {
+        if (blob == null) return;
+        selectedBlob = blob;
+        waveform.setSelectedBlob(blob);
+        waveform.revealBlob(blob);
+        showEditPage(1);
+        if (audition) auditionBlob(blob);
+    }
+
+    private void stepBlob(int delta) {
+        Mixer.Track track = editTrack();
+        PitchEdit.Analysis analysis =
+                track == null ? null : editAnalyses.get(track);
+        if (analysis == null || analysis.blobs.isEmpty()) return;
+        int idx = selectedBlob == null ? 0
+                : analysis.blobs.indexOf(selectedBlob);
+        if (idx < 0) idx = 0;
+        int next = Math.max(0, Math.min(analysis.blobs.size() - 1,
+                idx + delta));
+        selectBlob(analysis.blobs.get(next), true);
+    }
+
+    private void nudgeBlob(int semitones, int cents) {
+        if (selectedBlob == null) {
+            toast("先に音符を選んでください");
+            return;
+        }
+        pushEditUndo();
+        selectedBlob.targetMidi = Math.max(24, Math.min(108,
+                selectedBlob.targetMidi + semitones));
+        selectedBlob.centsOffset = Math.max(-50, Math.min(50,
+                selectedBlob.centsOffset + cents));
+        waveform.invalidate();
+        updateEditBarState();
+        applyPitchEdit(false);
+    }
+
+    private void splitSelectedBlob() {
+        Mixer.Track track = editTrack();
+        PitchEdit.Analysis analysis =
+                track == null ? null : editAnalyses.get(track);
+        if (analysis == null || selectedBlob == null) return;
+        double playSec = playPosFrames / (double) SAMPLE_RATE
+                - track.offsetMs / 1000.0;
+        double at = playSec > selectedBlob.startTime + 0.05
+                && playSec < selectedBlob.endTime - 0.05
+                ? playSec
+                : (selectedBlob.startTime + selectedBlob.endTime) / 2;
+        pushEditUndo();
+        PitchEdit.Blob right = PitchEdit.splitBlob(
+                analysis.blobs, selectedBlob, at);
+        if (right == null) {
+            editUndoStack.poll();
+            toast("この音符は分割できません");
+            return;
+        }
+        selectedBlob = right;
+        waveform.setSelectedBlob(right);
+        showEditAnalysis(track, analysis);
+        applyPitchEdit(false);
+    }
+
+    private void toggleMuteBlob() {
+        if (selectedBlob == null) {
+            toast("先に音符を選んでください");
+            return;
+        }
+        pushEditUndo();
+        selectedBlob.muted = !selectedBlob.muted;
+        waveform.invalidate();
+        updateEditBarState();
+        applyPitchEdit(false);
+    }
+
+    /** Play just the selected note (range-limited playback). */
+    private void auditionBlob(PitchEdit.Blob blob) {
+        Mixer.Track track = editTrack();
+        if (track == null || blob == null) return;
+        int offset = track.offsetMs * SAMPLE_RATE / 1000;
+        editRangeStartFrame = Math.max(0,
+                (int) Math.round(blob.startTime * SAMPLE_RATE) + offset);
+        editRangeEndFrame = Math.max(editRangeStartFrame + 1,
+                (int) Math.round(blob.endTime * SAMPLE_RATE) + offset);
+        editRangeActive = true;
+        editRangeLoop = false;
+        if (playing) pausePlayback();
+        playPosFrames = editRangeStartFrame;
+        startPlayback();
+        updateEditBarState();
+    }
+
+    private void toggleEditLoop() {
+        if (selectedBlob == null) {
+            toast("先に音符を選んでください");
+            return;
+        }
+        if (editRangeLoop) {
+            editRangeLoop = false;
+            editRangeActive = false;
+            updateEditBarState();
+            return;
+        }
+        Mixer.Track track = editTrack();
+        if (track == null) return;
+        int offset = track.offsetMs * SAMPLE_RATE / 1000;
+        editRangeStartFrame = Math.max(0,
+                (int) Math.round(selectedBlob.startTime * SAMPLE_RATE)
+                        + offset);
+        editRangeEndFrame = Math.max(editRangeStartFrame + 1,
+                (int) Math.round(selectedBlob.endTime * SAMPLE_RATE)
+                        + offset);
+        editRangeActive = true;
+        editRangeLoop = true;
+        if (playing) pausePlayback();
+        playPosFrames = editRangeStartFrame;
+        startPlayback();
+        updateEditBarState();
+    }
+
+    /** Effective playback range: edit selection range wins over trim. */
+    private int[] effectivePlayRange() {
+        if (editRangeActive && editRangeEndFrame > editRangeStartFrame) {
+            return new int[]{editRangeStartFrame, editRangeEndFrame};
+        }
+        return currentTrimFrames();
+    }
+
+    private boolean effectiveLoop() {
+        return editRangeActive ? editRangeLoop : loopPlayback;
+    }
+
+    // ---------------------------------------------------------- lane delete
+
+    private void deleteLane(int idx) {
+        if (idx < 0 || idx >= tracks.size()) return;
+        Mixer.Track removed = tracks.remove(idx);
+        undoTrack = removed;
+        undoIndex = idx;
+        undoSelected = selectedTrack;
+        if (selectedTrack >= tracks.size()) selectedTrack = tracks.size() - 1;
+        if (editMode && tracks.isEmpty()) exitEditMode();
+        rebuildTrackUi();
+        scheduleRender();
+        updateControls();
+        if (undoLabel != null) {
+            undoLabel.setText("「" + removed.name + "」を削除しました");
+        }
+        if (undoBarLayout != null) undoBarLayout.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(undoHideRunnable);
+        handler.postDelayed(undoHideRunnable, 6000);
+        markDirty();
+    }
+
+    private void restoreDeletedLane() {
+        if (undoTrack == null) return;
+        handler.removeCallbacks(undoHideRunnable);
+        int at = Math.max(0, Math.min(undoIndex, tracks.size()));
+        tracks.add(at, undoTrack);
+        selectedTrack = Math.max(0, Math.min(undoSelected, tracks.size() - 1));
+        undoTrack = null;
+        if (undoBarLayout != null) undoBarLayout.setVisibility(View.GONE);
+        rebuildTrackUi();
+        scheduleRender();
+        updateControls();
+        markDirty();
+    }
+
+    /** Fixed transport in the thumb zone: always visible, one copy. */
+    private View buildTransport() {
+        Themes.Theme t = theme();
+        LinearLayout transport = new LinearLayout(this);
+        transport.setOrientation(LinearLayout.VERTICAL);
+        transport.setBackground(tabBarBg());
+        transport.setElevation(dp(3));
+        transport.setPadding(dp(16), dp(8), dp(16), dp(12));
+
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        CheckBox countInBox = new CheckBox(this);
+        countInBoxRef = countInBox;
+        countInBox.setText("カウントイン");
+        countInBox.setSingleLine(true);
+        countInBox.setChecked(countIn);
+        styleToggle(countInBox);
+        countInBox.setOnCheckedChangeListener((b, checked) -> {
+            countIn = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(PREF_COUNTIN_DEFAULT, checked).apply();
+            markDirty();
+        });
+        countInBox.setTextSize(12);
+        subRow.addView(countInBox, new LinearLayout.LayoutParams(
+                dp(186), dp(48)));
+        Button exportKey = primaryButton("書き出し");
+        exportKeyRef = exportKey;
+        exportKey.setTextSize(14);
+        exportKey.setLetterSpacing(0.1f);
+        exportKey.setContentDescription("書き出しシートを開く。再度押すと閉じる");
+        exportKey.setOnClickListener(v -> togglePanel("export"));
+        subRow.addView(exportKey, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        Button projectKey = secondaryButton("プロジェクト");
+        projectKeyRef = projectKey;
+        projectKey.setTextSize(13);
+        projectKey.setContentDescription("プロジェクトを開く。再度押すと閉じる");
+        projectKey.setOnClickListener(v -> togglePanel("project"));
+        LinearLayout.LayoutParams projectLp =
+                new LinearLayout.LayoutParams(dp(104), dp(48));
+        projectLp.leftMargin = dp(8);
+        subRow.addView(projectKey, projectLp);
+        transport.addView(subRow);
+
+        LinearLayout recordRow = new LinearLayout(this);
+        recordRow.setOrientation(LinearLayout.HORIZONTAL);
+        recordRow.setGravity(Gravity.CENTER_VERTICAL);
+        recordRow.setPadding(0, dp(8), 0, 0);
+        playButton = primaryButton("▶ 再生");
+        playButton.setTextSize(15);
+        playButton.setOnClickListener(v -> onPlayButton());
+        recordRow.addView(playButton,
+                new LinearLayout.LayoutParams(0, dp(64), 1.4f));
+        pauseRecordButton = secondaryButton("一時停止");
+        pauseRecordButton.setTextSize(13);
+        pauseRecordButton.setOnClickListener(v -> onPauseRecordButton());
+        LinearLayout.LayoutParams pauseLp =
+                new LinearLayout.LayoutParams(dp(72), dp(64));
+        pauseLp.leftMargin = dp(8);
+        recordRow.addView(pauseRecordButton, pauseLp);
+        recordButton = new Button(this);
+        recordButton.setText("");
+        recordButton.setContentDescription("録音を開始");
+        recordButton.setBackground(recordButtonBg(false));
+        recordButton.setPadding(0, 0, 0, 0);
+        recordButton.setIncludeFontPadding(false);
+        recordButton.setGravity(Gravity.CENTER);
+        flatButton(recordButton);
+        recordButton.setOnClickListener(v -> onRecordButton());
+        addPressMotion(recordButton);
+        LinearLayout.LayoutParams recLp =
+                new LinearLayout.LayoutParams(dp(108), dp(108));
+        recLp.leftMargin = dp(10);
+        recLp.rightMargin = dp(10);
+        recordRow.addView(recordButton, recLp);
+        loopButton = secondaryButton("");
+        loopButton.setOnClickListener(v -> {
+            loopPlayback = !loopPlayback;
+            updateLoopButton();
+            markDirty();
+        });
+        loopButton.setTextSize(12);
+        recordRow.addView(loopButton,
+                new LinearLayout.LayoutParams(dp(84), dp(64)));
+        transport.addView(recordRow);
+        updateLoopButton();
+        return transport;
+    }
+
+    /** Detail key toggle: same key again closes the panel. */
+    private void toggleDetail(int which) {
+        String id = "detail" + which;
+        if (id.equals(openPanel)) {
+            closeOverlay();
+            return;
+        }
+        showDetail(which);
+    }
+
+    private void showDetail(int which) {
+        if (which == 0 && (selectedTrack < 0 || selectedTrack >= tracks.size())) {
+            toast("先にトラックを選んでください");
+            return;
+        }
+        if (which == 0) rebuildTrackEditor();
+        // Both contents stay attached; only visibility swaps. Removing
+        // and re-adding views forced a full relayout of the panel on
+        // every open, which read as a screen cut.
+        ensureDetailChildren();
+        trackEditorLayout.setVisibility(which == 0 ? View.VISIBLE : View.GONE);
+        editPanelLayout.setVisibility(which == 1 ? View.VISIBLE : View.GONE);
+        Themes.Theme t = theme();
+        detailTrackKey.setBackground(which == 0
+                ? Material.selectorKnob(t, density())
+                : rippleBg(Color.TRANSPARENT, dp(3)));
+        detailTrackKey.setTextColor(which == 0 ? t.keyText : t.muted);
+        detailTrackKey.setTypeface(which == 0
+                ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        detailMasterKey.setBackground(which == 1
+                ? Material.selectorKnob(t, density())
+                : rippleBg(Color.TRANSPARENT, dp(3)));
+        detailMasterKey.setTextColor(which == 1 ? t.keyText : t.muted);
+        detailMasterKey.setTypeface(which == 1
+                ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        detailEditKey.setBackground(rippleBg(Color.TRANSPARENT, dp(3)));
+        detailEditKey.setTextColor(t.muted);
+        detailEditKey.setTypeface(Typeface.DEFAULT);
+        openPanel = "detail" + which;
+        String title = which == 0
+                ? "「" + tracks.get(selectedTrack).name + "」の調整"
+                : "マスター・トリミング";
+        showOverlay(title, detailPanelLayout);
+    }
+
+    private void ensureDetailChildren() {
+        if (trackEditorLayout.getParent() != detailContainer) {
+            if (trackEditorLayout.getParent() instanceof ViewGroup) {
+                ((ViewGroup) trackEditorLayout.getParent())
+                        .removeView(trackEditorLayout);
+            }
+            detailContainer.addView(trackEditorLayout,
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (editPanelLayout.getParent() != detailContainer) {
+            if (editPanelLayout.getParent() instanceof ViewGroup) {
+                ((ViewGroup) editPanelLayout.getParent())
+                        .removeView(editPanelLayout);
+            }
+            detailContainer.addView(editPanelLayout,
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    /**
+     * Panel keys toggle. EXPORT / プロジェクト / 設定: pressing the
+     * key of the panel that is already open closes it — nobody should
+     * have to reach for a close button at the top of the screen.
+     */
+    private void togglePanel(String id) {
+        if (id.equals(openPanel)) {
+            if ("settings".equals(id)) closeSettings();
+            else closeOverlay();
+            return;
+        }
+        if ("settings".equals(id)) {
+            openSettings();
+        } else if ("export".equals(id)) {
+            openPanel = id;
+            showOverlay("書き出し", exportPanelLayout);
+        } else if ("project".equals(id)) {
+            rebuildLibrary();
+            openPanel = id;
+            showOverlay("プロジェクト", projectPanelLayout);
+        }
+        updatePanelKeyStates();
+    }
+
+    /** Engaged panel keys read as pressed-in (ink + lit index line). */
+    private void updatePanelKeyStates() {
+        if (exportKeyRef != null) {
+            boolean on = "export".equals(openPanel);
+            exportKeyRef.setBackground(Material.key(theme(), on ? 2 : 1,
+                    density()));
+        }
+        if (projectKeyRef != null) {
+            boolean on = "project".equals(openPanel);
+            projectKeyRef.setBackground(Material.key(theme(), on ? 2 : 0,
+                    density()));
+            projectKeyRef.setTextColor(buttonTextColors(
+                    on ? theme().onInk : theme().keyText));
+        }
+        if (masterKeyRef != null) {
+            boolean on = "detail1".equals(openPanel);
+            masterKeyRef.setBackground(Material.key(theme(), on ? 2 : 0,
+                    density()));
+            masterKeyRef.setTextColor(buttonTextColors(
+                    on ? theme().onInk : theme().keyText));
+        }
+        if (settingsKeyRef != null) {
+            boolean on = "settings".equals(openPanel);
+            settingsKeyRef.setBackground(Material.key(theme(), on ? 2 : 0,
+                    density()));
+            settingsKeyRef.setTextColor(buttonTextColors(
+                    on ? theme().onInk : theme().keyText));
+        }
+    }
+
+    // targetSdk 35 forces edge-to-edge, so without this the tab bar
+    // slides under the status bar and the punch-hole camera. Pad the
+    // shell by status bar + display cutout + navigation bar insets;
+    // the shell background still fills the whole window behind them.
+    private void applyWindowInsets(View shell) {
+        shell.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, top, right, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.statusBars()
+                                | WindowInsets.Type.navigationBars()
+                                | WindowInsets.Type.displayCutout());
+                left = bars.left;
+                top = bars.top;
+                right = bars.right;
+                bottom = bars.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+                if (Build.VERSION.SDK_INT >= 28
+                        && insets.getDisplayCutout() != null) {
+                    android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+            }
+            v.setPadding(left, top, right, bottom);
+            return insets;
+        });
+        // Status bar icons must contrast with the theme background
+        // that now shows through behind them. Deferred via post:
+        // getInsetsController() needs the decor view, which does not
+        // exist until setContentView has run.
+        shell.post(() -> applySystemBarsAppearance());
+        shell.requestApplyInsets();
+    }
+
+    private void applySystemBarsAppearance() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller =
+                    getWindow().getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(
+                        theme().dark ? 0 : mask, mask);
+            }
+        } else if (Build.VERSION.SDK_INT >= 23) {
+            int flags = getWindow().getDecorView().getSystemUiVisibility();
+            if (theme().dark) {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            } else {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
+    }
+
+    private void showOverlay(String title, View content) {
+        if (overlayPage == null || content == null) return;
+        if (settingsOpen) closeSettings();
+        if (content.getParent() != overlayContainer) {
+            if (content.getParent() instanceof ViewGroup) {
+                ((ViewGroup) content.getParent()).removeView(content);
+            }
+            overlayContainer.removeAllViews();
+            overlayContainer.addView(content, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+        overlayTitle.setText(title);
+        overlayOpen = true;
+        // Opaque from the first frame, small rise only. The old
+        // alpha 0 -> 1 fade showed the studio through the panel for
+        // ~180 ms, which is exactly the "screen cuts for an instant"
+        // the user reported on every panel open.
+        overlayPage.animate().cancel();
+        overlayPage.setAlpha(1f);
+        overlayPage.setVisibility(View.VISIBLE);
+        overlayPage.setTranslationY(dp(14));
+        overlayPage.animate().translationY(0f).setDuration(130)
+                .setInterpolator(new DecelerateInterpolator()).start();
+        updatePanelKeyStates();
+    }
+
+    private void closeOverlay() {
+        if (overlayPage == null) return;
+        overlayOpen = false;
+        openPanel = "";
+        overlayPage.animate().cancel();
+        overlayPage.setTranslationY(0f);
+        overlayPage.setAlpha(1f);
+        overlayPage.setVisibility(View.GONE);
+        updatePanelKeyStates();
+    }
+
+    /** Header plate: model silk, project name, settings key, screws. */
+    private View buildTopBar() {
+        Themes.Theme t = theme();
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(tabBarBg());
+        bar.setElevation(dp(2));
+        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        View screwL = new View(this);
+        screwL.setBackground(Material.screw(t, density(), 32f));
+        bar.addView(screwL, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        TextView plate = silkLabel("utAIte WR-25");
+        plate.setPadding(dp(10), 0, dp(8), 0);
+        plate.setTextSize(12);
+        // Hidden demo entry: tap the model plate 5 times to generate a
+        // synthetic detuned vocal lane (for trying Edit without a take).
+        plate.setOnClickListener(v -> {
+            long now = System.currentTimeMillis();
+            if (now - plateTapMs > 2500) plateTapCount = 0;
+            plateTapMs = now;
+            if (++plateTapCount >= 5) {
+                plateTapCount = 0;
+                addDemoVocalLane();
+            }
+        });
+        bar.addView(plate);
+        projectLabel = new TextView(this);
+        projectLabel.setTextSize(11);
+        projectLabel.setTextColor(t.muted);
+        projectLabel.setSingleLine(true);
+        projectLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        projectLabel.setGravity(Gravity.END);
+        projectLabel.setPadding(dp(6), 0, dp(8), 0);
+        bar.addView(projectLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        updateProjectLabel();
+        Button hamburger = new Button(this);
+        hamburger.setText("≡");
+        hamburger.setTextSize(20);
+        hamburger.setAllCaps(false);
+        hamburger.setTextColor(buttonTextColors(t.keyText));
+        hamburger.setBackground(secondaryBg());
+        flatButton(hamburger);
+        hamburger.setPadding(0, 0, 0, dp(4));
+        settingsKeyRef = hamburger;
+        hamburger.setContentDescription("設定を開く。再度押すと閉じる");
+        hamburger.setOnClickListener(v -> togglePanel("settings"));
+        addPressMotion(hamburger);
+        bar.addView(hamburger, new LinearLayout.LayoutParams(dp(48), dp(46)));
+        View screwR = new View(this);
+        screwR.setBackground(Material.screw(t, density(), 97f));
+        LinearLayout.LayoutParams screwLp =
+                new LinearLayout.LayoutParams(dp(14), dp(14));
+        screwLp.leftMargin = dp(8);
+        bar.addView(screwR, screwLp);
+        return bar;
+    }
+
+    /** Tabs are gone; kept only so old call sites open the right panel. */
+    private void selectTab(int idx, boolean animate) {
+        currentTab = Math.max(0, Math.min(3, idx));
+        if (currentTab == TAB_HISTORY) {
+            togglePanel("project");
+        } else if (currentTab == TAB_EXPORT) {
+            togglePanel("export");
+        }
+    }
+
+    private void openSettings() {
+        if (settingsPage == null) return;
+        if (overlayOpen) closeOverlay();
+        settingsOpen = true;
+        openPanel = "settings";
+        settingsPage.animate().cancel();
+        settingsPage.setAlpha(1f);
+        settingsPage.setVisibility(View.VISIBLE);
+        settingsPage.setTranslationX(dp(24));
+        settingsPage.animate().translationX(0f).setDuration(140)
+                .setInterpolator(new DecelerateInterpolator()).start();
+        updatePanelKeyStates();
+    }
+
+    private void closeSettings() {
+        if (settingsPage == null) return;
+        settingsOpen = false;
+        if ("settings".equals(openPanel)) openPanel = "";
+        settingsPage.animate().cancel();
+        settingsPage.setTranslationX(0f);
+        settingsPage.setAlpha(1f);
+        settingsPage.setVisibility(View.GONE);
+        updatePanelKeyStates();
+    }
+
+    // ---- duplicated record/MIX display sync helpers ----
+
+    private WaveformView[] waveforms() {
+        if (mixWaveform == null) return new WaveformView[]{waveform};
+        return new WaveformView[]{waveform, mixWaveform};
+    }
+
+    private void setWaveformPeaks(float[] peaks) {
+        for (WaveformView w : waveforms()) if (w != null) w.setPeaks(peaks);
+    }
+
+    private void setWaveformPlayFraction(float fraction) {
+        for (WaveformView w : waveforms()) if (w != null) w.setPlayFraction(fraction);
+    }
+
+    private void setWaveformTrim(float start, float end) {
+        for (WaveformView w : waveforms()) if (w != null) w.setTrim(start, end);
+    }
+
+    private void setWaveformLive(boolean live) {
+        for (WaveformView w : waveforms()) if (w != null) w.setLive(live);
+    }
+
+    private void setTimeText(String text) {
+        if (timeLabel != null) timeLabel.setText(text);
+        if (mixTimeLabel != null) mixTimeLabel.setText(text);
+    }
+
+    private void setStatusText(String text) {
+        // Record-tab status only. MIX has its own label (updated in
+        // updateControls) so it never shows record-only instructions.
+        if (statusLabel != null) statusLabel.setText(text);
+    }
+
+    private void applyThemeIndex(int idx) {
+        if (idx == themeIndex) return;
+        themeIndex = idx;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putInt(PREF_THEME, idx).apply();
+        if (!loadingProject) markDirty();
+        boolean wasPlaying = playing;
+        int pos = playPosFrames;
+        if (wasPlaying) pausePlayback();
+        setContentView(buildUi());
+        playPosFrames = pos;
+        if (mixPcm != null) refreshWaveformForMix();
+        updateControls();
+        if (wasPlaying) startPlayback();
+    }
+
+    /** Export option row: fixed silk label + LED radio group. */
+    private View exportOptionRow(String label, View group) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(13);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setTextColor(theme().text);
+        name.setSingleLine(true);
+        row.addView(name, new LinearLayout.LayoutParams(
+                dp(84), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(group, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.setMinimumHeight(dp(56));
+        return row;
+    }
+
+    private LinearLayout.LayoutParams weightedLp48(int leftMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        lp.leftMargin = leftMargin;
+        return lp;
+    }
+
+    private View videoFormatGroup() {
+        RadioGroup group = new RadioGroup(this);
+        group.setOrientation(RadioGroup.HORIZONTAL);
+        List<Formats.VideoFormatInfo> formats = Formats.videoFormats();
+        String firstAvailable = null;
+        for (int i = 0; i < formats.size(); i++) {
+            Formats.VideoFormatInfo f = formats.get(i);
+            if (f.available && firstAvailable == null) firstAvailable = f.id;
+            RadioButton radio = formatRadio(
+                    f.available ? f.label : f.label + "⊘", 300 + i, f.available);
+            group.addView(radio);
+            if (f.id.equals(videoFormatId) && f.available) group.check(300 + i);
+        }
+        if (group.getCheckedRadioButtonId() == -1 && firstAvailable != null) {
+            videoFormatId = firstAvailable;
+            for (int i = 0; i < formats.size(); i++) {
+                if (formats.get(i).id.equals(firstAvailable)) group.check(300 + i);
+            }
+        }
+        group.setOnCheckedChangeListener((g, id) -> {
+            videoFormatId = formats.get(id - 300).id;
+            markDirty();
+            updateControls();
+        });
+        return group;
+    }
+
+    private View audioFormatGroup() {
+        RadioGroup group = new RadioGroup(this);
+        group.setOrientation(RadioGroup.HORIZONTAL);
+        List<Formats.AudioFormatInfo> formats = Formats.audioFormats();
+        String firstAvailable = null;
+        for (int i = 0; i < formats.size(); i++) {
+            Formats.AudioFormatInfo f = formats.get(i);
+            if (f.available && firstAvailable == null) firstAvailable = f.id;
+            RadioButton radio = formatRadio(
+                    f.available ? f.label : f.label + "⊘", 200 + i, f.available);
+            group.addView(radio);
+            if (f.id.equals(audioFormatId) && f.available) group.check(200 + i);
+        }
+        if (group.getCheckedRadioButtonId() == -1 && firstAvailable != null) {
+            audioFormatId = firstAvailable;
+            for (int i = 0; i < formats.size(); i++) {
+                if (formats.get(i).id.equals(firstAvailable)) group.check(200 + i);
+            }
+        }
+        group.setOnCheckedChangeListener((g, id) -> {
+            audioFormatId = formats.get(id - 200).id;
+            markDirty();
+            updateControls();
+        });
+        return group;
+    }
+
+    private TextView reasonLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(11);
+        label.setTextColor(theme().muted);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        return label;
+    }
+
+    private RadioButton formatRadio(String label, int id, boolean enabled) {
+        RadioButton radio = new RadioButton(this);
+        radio.setId(id);
+        radio.setText(label);
+        radio.setTextSize(13);
+        radio.setSingleLine(true);
+        radio.setTextColor(buttonTextColors(theme().text));
+        styleRadio(radio);
+        radio.setEnabled(enabled);
+        radio.setPadding(dp(2), dp(4), dp(8), dp(4));
+        markCheckedRadio(radio);
+        return radio;
+    }
+
+    /** Checked radio reads bold + underlined, never by LED colour alone. */
+    private void markCheckedRadio(RadioButton radio) {
+        radio.setOnCheckedChangeListener((b, checked) -> {
+            b.setTypeface(checked ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            b.setPaintFlags(checked
+                    ? b.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                    : b.getPaintFlags() & ~android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        });
+    }
+
+    private RadioButton aspectRadio(String label, int id) {
+        RadioButton radio = new RadioButton(this);
+        radio.setId(id);
+        radio.setText(label);
+        radio.setTextSize(13);
+        radio.setSingleLine(true);
+        radio.setTextColor(buttonTextColors(theme().text));
+        styleRadio(radio);
+        radio.setPadding(dp(2), dp(4), dp(8), dp(4));
+        markCheckedRadio(radio);
+        return radio;
+    }
+
+    // ---------------------------------------------------------- track UI
+
+    /**
+     * Track lanes: only used lanes exist. Each lane is a channel
+     * strip — REC arm (selected lane lit red), mini waveform, mute /
+     * solo keys, and an inline volume fader that is never hidden
+     * behind a mode switch. Detail editing expands from the lane.
+     */
+    private void rebuildTrackUi() {
+        if (trackListLayout == null) return;
+        playbackSnapshot = new ArrayList<>(tracks);
+        Themes.Theme t = theme();
+        trackListLayout.removeAllViews();
+        // LCD sizing (v2.8.0): empty state caps the LCD and gives the
+        // area to start actions + recent projects; with lanes the
+        // LCD flexes but never below its 120dp floor because lanes
+        // compress first (see below).
+        if (waveform != null && waveform.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams wlp =
+                    (LinearLayout.LayoutParams) waveform.getLayoutParams();
+            if (tracks.isEmpty()) {
+                wlp.height = dp(264);
+                wlp.weight = 0;
+            } else {
+                wlp.height = 0;
+                wlp.weight = 1f;
+            }
+            waveform.setLayoutParams(wlp);
+        }
+        if (tracks.isEmpty()) {
+            buildEmptyState(t);
+            if (addRowLayout != null) addRowLayout.setVisibility(View.GONE);
+            rebuildTrackEditor();
+            return;
+        }
+        if (addRowLayout != null) addRowLayout.setVisibility(View.VISIBLE);
+        if (selectedTrack < 0 || selectedTrack >= tracks.size()) selectedTrack = 0;
+        // With 3-4 lanes only the selected lane carries the volume
+        // fader row; the rest are single 52dp strips. That keeps
+        // four lanes + add row inside the screen with a real LCD.
+        boolean compact = tracks.size() >= 3;
+
+        for (int i = 0; i < tracks.size(); i++) {
+            final int idx = i;
+            Mixer.Track track = tracks.get(i);
+            boolean selected = idx == selectedTrack;
+            boolean expanded = !compact || selected;
+            LinearLayout lane = new LinearLayout(this);
+            lane.setOrientation(LinearLayout.VERTICAL);
+            lane.setBackground(cardBg(selected));
+            lane.setPadding(dp(8), dp(2), dp(8), dp(2));
+            LinearLayout.LayoutParams laneLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) laneLp.topMargin = dp(5);
+
+            LinearLayout row1 = new LinearLayout(this);
+            row1.setOrientation(LinearLayout.HORIZONTAL);
+            row1.setGravity(Gravity.CENTER_VERTICAL);
+            Button arm = new Button(this);
+            arm.setText("● " + (idx + 1));
+            arm.setTextSize(14);
+            arm.setTypeface(Typeface.DEFAULT_BOLD);
+            arm.setAllCaps(false);
+            arm.setSingleLine(true);
+            if (selected) {
+                arm.setPaintFlags(arm.getPaintFlags()
+                        | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            }
+            arm.setTextColor(buttonTextColors(selected
+                    ? Color.rgb(255, 92, 76) : t.keyText));
+            arm.setBackground(chipBg(selected));
+            arm.setContentDescription("レーン" + (idx + 1) + "を選択"
+                    + (selected ? "中" : ""));
+            flatButton(arm);
+            arm.setOnClickListener(v -> {
+                selectedTrack = idx;
+                rebuildTrackUi();
+            });
+            addPressMotion(arm);
+            row1.addView(arm, new LinearLayout.LayoutParams(dp(52), dp(48)));
+            TextView name = new TextView(this);
+            name.setText(track.name + "\n"
+                    + TrackRole.label(track.role) + " "
+                    + WaveMath.formatTime(track.pcm.length / (double) SAMPLE_RATE));
+            name.setMaxLines(2);
+            name.setTextSize(11);
+            name.setTypeface(selected ? Typeface.DEFAULT_BOLD
+                    : Typeface.DEFAULT);
+            name.setTextColor(t.text);
+            name.setSingleLine(false);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setPadding(dp(6), 0, dp(2), 0);
+            name.setOnClickListener(v -> {
+                selectedTrack = idx;
+                rebuildTrackUi();
+            });
+            row1.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            WaveformView mini = new WaveformView(this);
+            mini.setTheme(t);
+            mini.setMini(true);
+            mini.setPeaks(WaveMath.rmsPeaks(track.pcm, 72));
+            mini.setContentDescription(track.name + "の波形");
+            mini.setOnClickListener(v -> {
+                selectedTrack = idx;
+                rebuildTrackUi();
+            });
+            LinearLayout.LayoutParams miniLp =
+                    new LinearLayout.LayoutParams(dp(56), dp(40));
+            miniLp.leftMargin = dp(4);
+            row1.addView(mini, miniLp);
+            Button mute = toggleChip("M", track.mute);
+            mute.setContentDescription(track.name + "をミュート"
+                    + (track.mute ? "中" : ""));
+            mute.setOnClickListener(v -> {
+                track.mute = !track.mute;
+                rebuildTrackUi();
+                scheduleRender();
+            });
+            LinearLayout.LayoutParams muteLp =
+                    new LinearLayout.LayoutParams(dp(48), dp(48));
+            muteLp.leftMargin = dp(5);
+            row1.addView(mute, muteLp);
+            Button solo = toggleChip("S", track.solo);
+            solo.setContentDescription(track.name + "をソロ"
+                    + (track.solo ? "中" : ""));
+            solo.setOnClickListener(v -> {
+                track.solo = !track.solo;
+                rebuildTrackUi();
+                scheduleRender();
+            });
+            LinearLayout.LayoutParams soloLp =
+                    new LinearLayout.LayoutParams(dp(48), dp(48));
+            soloLp.leftMargin = dp(5);
+            row1.addView(solo, soloLp);
+            Button delete = toggleChip("✕", false);
+            delete.setTextSize(14);
+            delete.setContentDescription(track.name + "のレーンを削除");
+            delete.setOnClickListener(v -> deleteLane(idx));
+            LinearLayout.LayoutParams deleteLp =
+                    new LinearLayout.LayoutParams(dp(48), dp(48));
+            deleteLp.leftMargin = dp(5);
+            row1.addView(delete, deleteLp);
+            lane.addView(row1);
+            lane.setOnLongClickListener(v -> {
+                String[] items = {"レーンを削除", "役割を変更（現在: "
+                        + TrackRole.label(track.role) + "）", "編集を開く"};
+                new AlertDialog.Builder(this)
+                        .setTitle(track.name)
+                        .setItems(items, (d, which) -> {
+                            if (which == 0) {
+                                deleteLane(idx);
+                            } else if (which == 1) {
+                                track.role = TrackRole.next(track.role);
+                                rebuildTrackUi();
+                                scheduleRender();
+                            } else {
+                                selectedTrack = idx;
+                                rebuildTrackUi();
+                                enterEditMode();
+                            }
+                        })
+                        .show();
+                return true;
+            });
+
+            if (expanded) {
+                // Inline volume fader on the working lane.
+                LinearLayout row2 = new LinearLayout(this);
+                row2.setOrientation(LinearLayout.HORIZONTAL);
+                row2.setGravity(Gravity.CENTER_VERTICAL);
+                TextView volLabel = silkLabel("VOL");
+                row2.addView(volLabel, new LinearLayout.LayoutParams(
+                        dp(34), ViewGroup.LayoutParams.WRAP_CONTENT));
+                SeekBar vol = new SeekBar(this);
+                vol.setMax(72);
+                vol.setProgress((int) Math.round((track.gainDb + 24) * 2));
+                styleSeekBar(vol);
+                vol.setPadding(dp(14), dp(11), dp(14), dp(11));
+                vol.setContentDescription(track.name + "の音量");
+                TextView volValue = new TextView(this);
+                volValue.setText(String.format(Locale.US, "%+.1f dB", track.gainDb));
+                volValue.setTextSize(12);
+                volValue.setTypeface(Typeface.MONOSPACE);
+                volValue.setTextColor(t.text);
+                volValue.setGravity(Gravity.END);
+                volValue.setSingleLine(true);
+                vol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar b, int p, boolean user) {
+                        track.gainDb = p / 2.0 - 24;
+                        volValue.setText(String.format(Locale.US, "%+.1f dB",
+                                track.gainDb));
+                        if (user) scheduleRender();
+                    }
+                    @Override public void onStartTrackingTouch(SeekBar b) {}
+                    @Override public void onStopTrackingTouch(SeekBar b) {}
+                });
+                row2.addView(vol, new LinearLayout.LayoutParams(
+                        0, dp(48), 1f));
+                row2.addView(volValue, new LinearLayout.LayoutParams(
+                        dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
+                if (TrackRole.isVocalLike(track.role)) {
+                    Button editKey = secondaryButton("編集");
+                    editKey.setTextSize(13);
+                    editKey.setSingleLine(true);
+                    editKey.setContentDescription(track.name + "のピッチ編集を開く");
+                    editKey.setOnClickListener(v -> {
+                        selectedTrack = idx;
+                        rebuildTrackUi();
+                        enterEditMode();
+                    });
+                    LinearLayout.LayoutParams editLp =
+                            new LinearLayout.LayoutParams(dp(56), dp(48));
+                    editLp.leftMargin = dp(6);
+                    row2.addView(editKey, editLp);
+                }
+                Button adjust = secondaryButton("調整");
+                adjust.setTextSize(13);
+                adjust.setSingleLine(true);
+                adjust.setContentDescription(track.name + "の詳細調整を開く");
+                adjust.setOnClickListener(v -> {
+                    boolean sameLaneOpen = "detail0".equals(openPanel)
+                            && selectedTrack == idx;
+                    selectedTrack = idx;
+                    rebuildTrackUi();
+                    if (sameLaneOpen) closeOverlay();
+                    else showDetail(0);
+                });
+                LinearLayout.LayoutParams adjLp =
+                        new LinearLayout.LayoutParams(dp(60), dp(48));
+                adjLp.leftMargin = dp(6);
+                row2.addView(adjust, adjLp);
+                lane.addView(row2);
+            }
+            trackListLayout.addView(lane, laneLp);
+        }
+        rebuildTrackEditor();
+    }
+
+    /**
+     * Empty studio: REC in the transport is the one record key, so
+     * the centre offers the other two ways in — import an
+     * accompaniment, or reopen a recent project — with no void.
+     */
+    private void buildEmptyState(Themes.Theme t) {
+        LinearLayout startRow = new LinearLayout(this);
+        startRow.setOrientation(LinearLayout.HORIZONTAL);
+        startRow.setPadding(0, dp(4), 0, 0);
+        Button importStart = primaryButton("伴奏を取り込む");
+        importStart.setTextSize(15);
+        importStart.setSingleLine(true);
+        importStart.setOnClickListener(v -> onImportButton());
+        startRow.addView(importStart, new LinearLayout.LayoutParams(
+                0, dp(68), 1f));
+        Button projectStart = secondaryButton("プロジェクトを開く");
+        projectStart.setTextSize(14);
+        projectStart.setSingleLine(true);
+        projectStart.setOnClickListener(v -> togglePanel("project"));
+        LinearLayout.LayoutParams projectLp =
+                new LinearLayout.LayoutParams(0, dp(68), 1f);
+        projectLp.leftMargin = dp(10);
+        startRow.addView(projectStart, projectLp);
+        trackListLayout.addView(startRow);
+        List<ProjectStore.ProjectInfo> recent =
+                ProjectStore.listProjects(projectsRoot(), false);
+        trackListLayout.addView(sectionLabel("最近のプロジェクト"));
+        if (recent.isEmpty()) {
+            TextView none = new TextView(this);
+            none.setText("保存済みプロジェクトなし。録音は下のRECキーから");
+            none.setTextSize(13);
+            none.setTextColor(t.muted);
+            none.setSingleLine(true);
+            none.setPadding(0, dp(6), 0, dp(10));
+            trackListLayout.addView(none);
+            // Key legend fills the first-run screen (silk print on
+            // the chassis, not a tutorial overlay).
+            LinearLayout legend = new LinearLayout(this);
+            legend.setOrientation(LinearLayout.VERTICAL);
+            legend.setBackground(cardBg(false));
+            legend.setPadding(dp(16), dp(10), dp(16), dp(10));
+            String[][] legendRows = {
+                    {"● REC", "録音開始・停止"},
+                    {"▶ 再生", "ミックスを試聴"},
+                    {"書き出し", "波形動画・音声を書き出す"},
+            };
+            for (String[] rowText : legendRows) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                TextView key = new TextView(this);
+                key.setText(rowText[0]);
+                key.setTextSize(13);
+                key.setTypeface(Typeface.DEFAULT_BOLD);
+                key.setTextColor(t.text);
+                key.setSingleLine(true);
+                row.addView(key, new LinearLayout.LayoutParams(
+                        dp(96), ViewGroup.LayoutParams.WRAP_CONTENT));
+                TextView desc = new TextView(this);
+                desc.setText(rowText[1]);
+                desc.setTextSize(13);
+                desc.setTextColor(t.muted);
+                desc.setSingleLine(true);
+                row.addView(desc, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                legend.addView(row, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+            }
+            trackListLayout.addView(legend);
+            return;
+        }
+        SimpleDateFormat dateFmt =
+                new SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN);
+        int shown = Math.min(3, recent.size());
+        for (int i = 0; i < shown; i++) {
+            ProjectStore.ProjectInfo info = recent.get(i);
+            final String id = info.data.id;
+            Button row = secondaryButton(info.data.name + "　"
+                    + dateFmt.format(new Date(info.data.updatedAtMs))
+                    + "・トラック" + info.data.tracks.size() + "本");
+            row.setTextSize(13);
+            row.setSingleLine(true);
+            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            row.setPadding(dp(14), 0, dp(14), 0);
+            row.setContentDescription(info.data.name + "を開く");
+            row.setOnClickListener(v -> onOpenProject(id));
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+            if (i > 0) rowLp.topMargin = dp(6);
+            trackListLayout.addView(row, rowLp);
+        }
+    }
+
+    /** Mute/solo toggle: ink-filled when active so state reads at a glance. */
+    private Button toggleChip(String text, boolean active) {
+        Themes.Theme t = theme();
+        Button button = new Button(this);
+        button.setText(text);
+        button.setTextSize(16);
+        button.setTypeface(Typeface.DEFAULT_BOLD);
+        button.setAllCaps(false);
+        button.setTextColor(buttonTextColors(active ? t.onInk : t.keyText));
+        button.setBackground(chipBg(active));
+        if (active) {
+            button.setPaintFlags(button.getPaintFlags()
+                    | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+        }
+        flatButton(button);
+        addPressMotion(button);
+        return button;
+    }
+
+    /** Editor slider row that shares leftover page height. */
+    private void addEditorSlider(View row) {
+        editorPageContainer.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
+
+    private void rebuildTrackEditor() {
+        trackEditorLayout.removeAllViews();
+        if (selectedTrack < 0 || selectedTrack >= tracks.size()) return;
+        Mixer.Track track = tracks.get(selectedTrack);
+        Themes.Theme t = theme();
+        // Two pages, balanced against the 485dp detail budget
+        // (v2.8.0): page 1 = presets (2 rows of 4) + volume/pan/EQ,
+        // page 2 = finish/space sliders + noise reduction. The role
+        // key shares the segment row; lane deletion lives on the
+        // lane's own ✕ key only. The overlay title names the track.
+        if ("detail0".equals(openPanel) && overlayTitle != null) {
+            overlayTitle.setText("「" + track.name + "」の調整");
+        }
+        if (editorPage > 2) editorPage = 0;
+        LinearLayout segRow = new LinearLayout(this);
+        segRow.setOrientation(LinearLayout.HORIZONTAL);
+        segRow.setGravity(Gravity.CENTER_VERTICAL);
+        segRow.setPadding(0, dp(6), 0, 0);
+        LinearLayout editorSeg = new LinearLayout(this);
+        editorSeg.setOrientation(LinearLayout.HORIZONTAL);
+        editorSeg.setBackground(Material.channel(t, density(), dp(4)));
+        editorSeg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        String[] editorLabels = {"基本", "効果", "自動化"};
+        for (int i = 0; i < 3; i++) {
+            final int page = i;
+            Button key = new Button(this);
+            key.setText(editorLabels[i]);
+            key.setTextSize(13);
+            key.setAllCaps(false);
+            key.setSingleLine(true);
+            flatButton(key);
+            boolean active = editorPage == page;
+            key.setBackground(active ? Material.selectorKnob(t, density())
+                    : rippleBg(Color.TRANSPARENT, dp(3)));
+            key.setTextColor(active ? t.keyText : t.muted);
+            key.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            key.setOnClickListener(v -> {
+                editorPage = page;
+                rebuildTrackEditor();
+            });
+            addPressMotion(key);
+            editorSeg.addView(key, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        }
+        segRow.addView(editorSeg, new LinearLayout.LayoutParams(0, dp(54), 1f));
+        Button roleKey = secondaryButton("役割: " + TrackRole.label(track.role));
+        roleKey.setTextSize(12);
+        roleKey.setSingleLine(true);
+        roleKey.setContentDescription("役割を変更。伴奏はピッチ補正対象外");
+        roleKey.setOnClickListener(v -> {
+            track.role = TrackRole.next(track.role);
+            rebuildTrackUi();
+            scheduleRender();
+        });
+        LinearLayout.LayoutParams roleLp =
+                new LinearLayout.LayoutParams(dp(118), dp(48));
+        roleLp.leftMargin = dp(8);
+        segRow.addView(roleKey, roleLp);
+        trackEditorLayout.addView(segRow);
+        editorPageContainer = new LinearLayout(this);
+        editorPageContainer.setOrientation(LinearLayout.VERTICAL);
+        trackEditorLayout.addView(editorPageContainer,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        if (editorPage == 0) {
+            // Presets: built-ins + user presets + save key, 4 per row.
+            // At most two rows (8 keys) so the page can never overflow;
+            // extra user presets stay saved and rotate in by recency
+            // of the list order (newest last, shown first).
+            java.util.List<Button> presetKeys = new java.util.ArrayList<>();
+            for (Presets.Preset preset : Presets.builtIns()) {
+                presetKeys.add(presetChip(preset, false));
+            }
+            java.util.List<Presets.Preset> userShown =
+                    new java.util.ArrayList<>(userPresets);
+            java.util.Collections.reverse(userShown);
+            for (Presets.Preset preset : userShown) {
+                if (presetKeys.size() >= 7) break;
+                presetKeys.add(presetChip(preset, true));
+            }
+            Button savePreset = new Button(this);
+            savePreset.setText("＋ 保存");
+            savePreset.setTextSize(13);
+            savePreset.setAllCaps(false);
+            savePreset.setSingleLine(true);
+            savePreset.setContentDescription("現在の設定をプリセットとして保存");
+            savePreset.setTextColor(buttonTextColors(t.keyText));
+            savePreset.setBackground(secondaryBg());
+            flatButton(savePreset);
+            savePreset.setOnClickListener(v -> showNameDialog("プリセット名",
+                    track.name + "の設定", name -> {
+                        Presets.Preset preset = Presets.Preset.fromTrack(name, track);
+                        userPresets.removeIf(pr -> pr.name.equals(name));
+                        userPresets.add(preset);
+                        persistUserPresets();
+                        rebuildTrackEditor();
+                        toast("プリセット「" + name + "」を保存しました");
+                    }));
+            addPressMotion(savePreset);
+            presetKeys.add(savePreset);
+            for (int i = 0; i < presetKeys.size(); i += 4) {
+                LinearLayout presetRow = new LinearLayout(this);
+                presetRow.setOrientation(LinearLayout.HORIZONTAL);
+                presetRow.setPadding(0, dp(6), 0, 0);
+                for (int j = i; j < Math.min(i + 4, presetKeys.size()); j++) {
+                    Button key = presetKeys.get(j);
+                    key.setSingleLine(true);
+                    key.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            0, dp(48), 1f);
+                    if (j > i) lp.leftMargin = dp(6);
+                    presetRow.addView(key, lp);
+                }
+                editorPageContainer.addView(presetRow);
+            }
+            addEditorSlider(bigSliderRow("音量", 0, 72,
+                    (int) Math.round((track.gainDb + 24) * 2),
+                    v -> String.format(Locale.US, "%+.1f dB", v / 2.0 - 24),
+                    v -> { track.gainDb = v / 2.0 - 24; scheduleRender(); }));
+            addEditorSlider(bigSliderRow("パン", 0, 100,
+                    (int) Math.round(track.pan * 50) + 50,
+                    v -> v == 50 ? "中央" : (v < 50 ? "L" + (50 - v) : "R" + (v - 50)),
+                    v -> { track.pan = (v - 50) / 50.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("低音", 0, 24,
+                    (int) Math.round(track.eqLowDb) + 12,
+                    v -> String.format(Locale.US, "%+d dB", v - 12),
+                    v -> { track.eqLowDb = v - 12; scheduleRender(); }));
+            addEditorSlider(sliderRow("中音", 0, 24,
+                    (int) Math.round(track.eqMidDb) + 12,
+                    v -> String.format(Locale.US, "%+d dB", v - 12),
+                    v -> { track.eqMidDb = v - 12; scheduleRender(); }));
+            addEditorSlider(sliderRow("高音", 0, 24,
+                    (int) Math.round(track.eqHighDb) + 12,
+                    v -> String.format(Locale.US, "%+d dB", v - 12),
+                    v -> { track.eqHighDb = v - 12; scheduleRender(); }));
+            addEditorSlider(sliderRow("開始位置", 0, 100,
+                    track.offsetMs / 10 + 50,
+                    v -> String.format(Locale.US, "%+d ms", (v - 50) * 10),
+                    v -> { track.offsetMs = (v - 50) * 10; scheduleRender(); }));
+        } else if (editorPage == 1) {
+            addEditorSlider(sliderRow("コンプ", 0, 100,
+                    (int) Math.round(track.comp * 100),
+                    v -> v + "%",
+                    v -> { track.comp = v / 100.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("ディエッサー", 0, 100,
+                    (int) Math.round(track.deess * 100),
+                    v -> v + "%",
+                    v -> { track.deess = v / 100.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("サチュレーション", 0, 100,
+                    (int) Math.round(track.saturation * 100),
+                    v -> v + "%",
+                    v -> { track.saturation = v / 100.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("ダブラー", 0, 100,
+                    (int) Math.round(track.doubler * 100),
+                    v -> v + "%",
+                    v -> { track.doubler = v / 100.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("リバーブ", 0, 100,
+                    (int) Math.round(track.reverb * 100),
+                    v -> v + "%",
+                    v -> { track.reverb = v / 100.0; scheduleRender(); }));
+            addEditorSlider(sliderRow("ディレイ", 0, 100,
+                    (int) Math.round(track.delay * 100),
+                    v -> v + "%",
+                    v -> { track.delay = v / 100.0; scheduleRender(); }));
+            buildNoiseReduceSection(track);
+        } else {
+            buildAutomationTakePage(track);
+        }
+    }
+
+    /**
+     * Noise reduction for the selected track, compact form: one
+     * section line carrying the A/B state, then strength + apply.
+     * Non-destructive: the original PCM is kept, processed PCM
+     * replaces track.pcm only while applied, A/B toggles between
+     * the two, undo restores the original for good.
+     */
+    private void buildNoiseReduceSection(Mixer.Track track) {
+        boolean applied = nrProcessed.containsKey(track)
+                && track.pcm == nrProcessed.get(track);
+        boolean hasProcessed = nrProcessed.containsKey(track);
+        int strengthPct = nrStrength.getOrDefault(track, 60);
+        editorPageContainer.addView(sectionLabel(hasProcessed
+                ? "ノイズ除去（" + (applied ? "処理後を再生中" : "原音を再生中") + "）"
+                : "ノイズ除去"));
+        final int[] strengthBox = {strengthPct};
+        addEditorSlider(sliderRow("強さ", 0, 100, strengthPct,
+                v -> v + "%",
+                v -> {
+                    strengthBox[0] = v;
+                    nrStrength.put(track, v);
+                }));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(4), 0, 0);
+        Button applyButton = primaryButton(hasProcessed ? "この強さで再処理" : "ノイズ除去を適用");
+        applyButton.setTextSize(14);
+        applyButton.setSingleLine(true);
+        applyButton.setOnClickListener(v -> applyNoiseReduce(track, strengthBox[0]));
+        row.addView(applyButton, weightedLp48(0));
+        if (hasProcessed) {
+            Button abButton = secondaryButton(applied ? "原音を聴く" : "処理後を聴く");
+            abButton.setTextSize(13);
+            abButton.setSingleLine(true);
+            abButton.setOnClickListener(v -> {
+                track.pcm = applied ? nrOriginals.get(track) : nrProcessed.get(track);
+                track.pcmDirty = true;
+                rebuildTrackUi();
+                scheduleRender();
+            });
+            row.addView(abButton, weightedLp48(dp(8)));
+            Button undoButton = secondaryButton("取り消し");
+            undoButton.setTextSize(13);
+            undoButton.setSingleLine(true);
+            undoButton.setOnClickListener(v -> {
+                track.pcm = nrOriginals.get(track);
+                track.pcmDirty = true;
+                nrOriginals.remove(track);
+                nrProcessed.remove(track);
+                rebuildTrackUi();
+                scheduleRender();
+                toast("ノイズ除去を取り消しました");
+            });
+            row.addView(undoButton, weightedLp48(dp(8)));
+        }
+        editorPageContainer.addView(row);
+    }
+
+    private void applyNoiseReduce(Mixer.Track track, int strengthPct) {
+        if (track.pcm == null || track.pcm.length == 0) return;
+        // Always process from the original so re-processing at a new
+        // strength does not stack reductions.
+        short[] source = nrOriginals.getOrDefault(track, track.pcm);
+        setStatusText("ノイズ除去中…");
+        new Thread(() -> {
+            short[] processed = NoiseReduce.process(
+                    source, SAMPLE_RATE, strengthPct / 100.0);
+            handler.post(() -> {
+                nrOriginals.put(track, source);
+                nrProcessed.put(track, processed);
+                nrStrength.put(track, strengthPct);
+                track.pcm = processed;
+                track.pcmDirty = true;
+                rebuildTrackUi();
+                scheduleRender();
+                setStatusText("ノイズ除去を適用しました（強さ" + strengthPct + "%）");
+            });
+        }, "noise-reduce").start();
+    }
+
+    // ---------------------------------------------------------- pitch UI
+
+    private void showPitch(Pitch.Result r) {
+        if (pitchNoteLabel == null) return;
+        if (r != null && r.voiced) {
+            pitchNoteLabel.setText(r.noteName);
+            pitchDetailLabel.setText(String.format(Locale.US,
+                    "%.1f Hz / %+dセント%s", r.freqHz, Math.round(r.cents),
+                    Math.abs(r.cents) <= 10 ? "（合ってる）" : ""));
+            centsMeter.setPitch(r.cents, true);
+            if (waveform != null) {
+                waveform.setTuner(r.cents, true, r.noteName, currentLevel);
+            }
+        } else {
+            pitchNoteLabel.setText("--");
+            pitchDetailLabel.setText("音高: 録音・再生中に表示");
+            centsMeter.setPitch(0, false);
+            if (waveform != null) {
+                waveform.setTuner(0, false, "--", currentLevel);
+            }
+        }
+    }
+
+    /** Throttled live pitch from the recording tail or playback head. */
+    private void maybeUpdatePitch(short[] pcm, int offset) {
+        long now = System.currentTimeMillis();
+        if (now - lastPitchUpdateMs < 100) return;
+        lastPitchUpdateMs = now;
+        if (pcm == null || offset < 0 || offset >= pcm.length) return;
+        int len = Math.min(Pitch.FRAME_SIZE, pcm.length - offset);
+        if (len < Pitch.FRAME_SIZE / 2) return;
+        showPitch(Pitch.estimate(pcm, offset, len, SAMPLE_RATE));
+    }
+
+    private Button presetChip(Presets.Preset preset, boolean isUser) {
+        Themes.Theme t = theme();
+        Button chip = new Button(this);
+        chip.setText(isUser ? "★ " + preset.name : preset.name);
+        chip.setTextSize(12);
+        chip.setPadding(dp(2), 0, dp(2), 0);
+        chip.setAllCaps(false);
+        chip.setTextColor(buttonTextColors(t.keyText));
+        chip.setBackground(secondaryBg());
+        flatButton(chip);
+        chip.setOnClickListener(v -> {
+            if (selectedTrack < 0 || selectedTrack >= tracks.size()) return;
+            preset.applyTo(tracks.get(selectedTrack));
+            rebuildTrackEditor();
+            scheduleRender();
+            toast("プリセット「" + preset.name + "」を適用");
+        });
+        if (isUser) {
+            chip.setOnLongClickListener(v -> {
+                new AlertDialog.Builder(this)
+                        .setTitle("プリセットを削除")
+                        .setMessage("「" + preset.name + "」を削除しますか？")
+                        .setPositiveButton("削除", (d, w) -> {
+                            userPresets.remove(preset);
+                            persistUserPresets();
+                            rebuildTrackEditor();
+                        })
+                        .setNegativeButton("キャンセル", null)
+                        .show();
+                return true;
+            });
+        }
+        addPressMotion(chip);
+        return chip;
+    }
+
+    private void persistUserPresets() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_USER_PRESETS, Presets.toJson(userPresets)).apply();
+    }
+    private interface SliderFormatter { String format(int value); }
+    private interface SliderListener { void onChange(int value); }
+
+    private View sliderRow(String label, int min, int max, int initial,
+                           SliderFormatter formatter, SliderListener listener) {
+        return sliderRowInternal(label, min, max, initial, formatter, listener, false);
+    }
+
+    private View bigSliderRow(String label, int min, int max, int initial,
+                              SliderFormatter formatter, SliderListener listener) {
+        return sliderRowInternal(label, min, max, initial, formatter, listener, true);
+    }
+
+    private View sliderRowInternal(String label, int min, int max, int initial,
+                                   SliderFormatter formatter, SliderListener listener,
+                                   boolean big) {
+        Themes.Theme t = theme();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(big ? 52 : 48));
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(big ? 15 : 13);
+        name.setTypeface(big ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        name.setTextColor(big ? t.text : t.muted);
+        name.setSingleLine(true);
+        row.addView(name, new LinearLayout.LayoutParams(dp(104),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max - min);
+        bar.setProgress(Math.max(min, Math.min(max, initial)) - min);
+        styleSeekBar(bar);
+        bar.setPadding(dp(14), dp(12), dp(14), dp(12));
+        TextView value = new TextView(this);
+        value.setText(formatter.format(initial));
+        value.setTextSize(big ? 15 : 13);
+        value.setTypeface(Typeface.create(Typeface.MONOSPACE,
+                big ? Typeface.BOLD : Typeface.NORMAL));
+        value.setTextColor(t.text);
+        value.setGravity(Gravity.END);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int p, boolean user) {
+                int v = p + min;
+                value.setText(formatter.format(v));
+                if (user) listener.onChange(v);
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) {}
+        });
+        row.addView(bar, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        value.setSingleLine(true);
+        row.addView(value, new LinearLayout.LayoutParams(dp(60),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
+    }
+
+    private Button smallButton(String text) {
+        Button button = secondaryButton(text);
+        button.setTextSize(13);
+        return button;
     }
 
     private void addPressMotion(View view) {
         view.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
-                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).start();
+                    // Physical key sinks into the chassis.
+                    v.animate().translationY(dp(2)).setDuration(60).start();
                     break;
                 case android.view.MotionEvent.ACTION_UP:
                 case android.view.MotionEvent.ACTION_CANCEL:
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(160)
+                    v.animate().translationY(0f).setDuration(140)
                             .setInterpolator(new DecelerateInterpolator()).start();
                     break;
             }
-            return false; // let click handling proceed
+            return false;
         });
     }
 
     private TextView sectionLabel(String text) {
         TextView label = new TextView(this);
         label.setText(text);
-        label.setTextSize(14);
+        label.setTextSize(13);
         label.setTypeface(Typeface.DEFAULT_BOLD);
-        label.setTextColor(TEXT_DARK);
-        label.setPadding(0, dp(22), 0, dp(8));
+        label.setLetterSpacing(0.05f);
+        label.setTextColor(theme().text);
+        label.setSingleLine(true);
+        label.setPadding(0, dp(10), 0, dp(4));
+        label.setBackground(engravedBg());
         return label;
     }
-
-    private SeekBar trimSeekBar() {
-        SeekBar bar = new SeekBar(this);
-        bar.setMax(1000);
-        bar.setProgressTintList(ColorStateList.valueOf(PURPLE));
-        bar.setProgressBackgroundTintList(
-                ColorStateList.valueOf(Color.rgb(221, 214, 254)));
-        bar.setThumbTintList(ColorStateList.valueOf(PURPLE));
-        return bar;
-    }
-
-    private View labeledBar(String label, SeekBar bar) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView text = new TextView(this);
-        text.setText(label);
-        text.setTextSize(13);
-        text.setTextColor(TEXT_MUTED);
-        row.addView(text, new LinearLayout.LayoutParams(dp(40),
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.addView(bar, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return row;
-    }
-
-    private RadioButton aspectRadio(String label, int id, boolean checked) {
-        RadioButton radio = new RadioButton(this);
-        radio.setId(id + 100);
-        radio.setText(label);
-        radio.setTextSize(14);
-        radio.setTextColor(TEXT_DARK);
-        radio.setButtonTintList(ColorStateList.valueOf(PURPLE));
-        radio.setChecked(checked);
-        radio.setPadding(dp(4), dp(8), dp(14), dp(8));
-        return radio;
-    }
-
     private Button primaryButton(String text) {
+        Themes.Theme t = theme();
         Button button = new Button(this);
         button.setText(text);
-        button.setTextColor(Color.WHITE);
+        button.setTextColor(buttonTextColors(t.onInk));
         button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setBackground(roundedBg(PURPLE, dp(16)));
+        button.setBackground(primaryBg());
         button.setAllCaps(false);
+        button.setPadding(dp(6), 0, dp(6), 0);
+        flatButton(button);
         addPressMotion(button);
         return button;
     }
 
     private Button secondaryButton(String text) {
+        Themes.Theme t = theme();
         Button button = new Button(this);
         button.setText(text);
-        button.setTextColor(PURPLE_DARK);
+        button.setTextColor(buttonTextColors(t.keyText));
         button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setBackground(roundedBg(LAVENDER_BG, dp(16)));
+        button.setBackground(secondaryBg());
         button.setAllCaps(false);
+        button.setPadding(dp(6), 0, dp(6), 0);
+        flatButton(button);
         addPressMotion(button);
         return button;
     }
 
+    /** No state-list lift; material shadow is baked into the drawable. */
+    private void flatButton(Button button) {
+        button.setElevation(0f);
+        button.setStateListAnimator(null);
+    }
+
+    /** Enabled color + neutral-gray disabled color (never tinted). */
+    private ColorStateList buttonTextColors(int enabledColor) {
+        return new ColorStateList(
+                new int[][]{{-android.R.attr.state_enabled}, {}},
+                new int[]{theme().disabledText, enabledColor});
+    }
+
+    /** CheckBox / RadioButton tint: ink when checked, gray otherwise. */
+    private ColorStateList controlTint() {
+        Themes.Theme t = theme();
+        return new ColorStateList(
+                new int[][]{
+                        {-android.R.attr.state_enabled},
+                        {android.R.attr.state_checked},
+                        {}},
+                new int[]{t.disabledText, t.text, t.muted});
+    }
+
+    // ---- Material surfaces (v2.4.1): texture from light/shade only.
+    // Raised treatment (highlight + shadow) is reserved for physical
+    // objects: primary buttons, the waveform panel, the record button.
+    // Secondary surfaces get a gradient and a hairline, nothing more.
+
+    /** Chassis faceplate the whole device is built on. */
+    private Drawable groundBg() {
+        return Material.chassis(theme(), density());
+    }
+
+    /** Top plate of the chassis, seam line along its lower edge. */
+    private Drawable tabBarBg() {
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{
+                Material.faceplate(theme(), density(), 0), engravedBg()});
+        return layers;
+    }
+
+    /** Engraved rule: hairline with a light line just below it. */
+    private Drawable engravedBg() {
+        Themes.Theme t = theme();
+        int light = Color.argb(t.dark ? 46 : 110, 255, 255, 255);
+        return new EngravedRuleDrawable(t.hairline, light, dp(1));
+    }
+
+    private static final class EngravedRuleDrawable extends Drawable {
+        private final Paint linePaint = new Paint();
+        private final Paint lightPaint = new Paint();
+        private final int linePx;
+
+        EngravedRuleDrawable(int line, int light, int linePx) {
+            linePaint.setColor(line);
+            lightPaint.setColor(light);
+            this.linePx = Math.max(1, linePx);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            canvas.drawRect(b.left, b.bottom - linePx * 2, b.right,
+                    b.bottom - linePx, linePaint);
+            canvas.drawRect(b.left, b.bottom - linePx, b.right, b.bottom,
+                    lightPaint);
+        }
+
+        @Override public void setAlpha(int alpha) {
+            linePaint.setAlpha(alpha);
+            lightPaint.setAlpha(alpha);
+        }
+
+        @Override public void setColorFilter(ColorFilter f) {
+            linePaint.setColorFilter(f);
+            lightPaint.setColorFilter(f);
+        }
+
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    private Drawable disabledSurface() {
+        Themes.Theme t = theme();
+        return Material.gradient(Material.shift(t.disabled, 0.025f),
+                Material.shift(t.disabled, -0.035f), dp(2),
+                Material.shift(t.hairline, -0.03f), dp(1));
+    }
+
+    private RippleDrawable withRipple(Drawable enabledSurface) {
+        Themes.Theme t = theme();
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled},
+                disabledSurface());
+        states.addState(new int[]{}, enabledSurface);
+        int ripple = t.dark ? Color.WHITE : t.text;
+        return new RippleDrawable(ColorStateList.valueOf(
+                Color.argb(36, Color.red(ripple), Color.green(ripple),
+                        Color.blue(ripple))),
+                states, roundedBg(Color.WHITE, dp(2)));
+    }
+
+    /** Primary key: black keycap with a side wall, sinks when pressed. */
+    private Drawable primaryBg() {
+        return Material.key(theme(), 1, density());
+    }
+
+    /** Secondary key: light keycap, printed label, side wall. */
+    private Drawable secondaryBg() {
+        return Material.key(theme(), 0, density());
+    }
+
+    /** Engaged key (loop / mute / solo): ink keycap, lit index line. */
+    private Drawable chipBg(boolean active) {
+        return Material.key(theme(), active ? 2 : 0, density());
+    }
+
+    /** Theme picker swatch: miniature of that colorway. */
+    private Drawable themeChipBg(Themes.Theme th, boolean selected) {
+        return Material.themeSwatch(th, selected, density());
+    }
+
+    /** Track row / history card: faceplate sheet on the chassis. */
+    private Drawable cardBg(boolean selected) {
+        Themes.Theme t = theme();
+        if (selected) return Material.faceplate(t, density(), dp(3));
+        int top = Material.shift(Material.chassisColor(t), 0.03f);
+        int bottom = Material.shift(Material.chassisColor(t), -0.03f);
+        return Material.gradient(top, bottom, dp(3),
+                Material.shift(t.hairline, t.dark ? 0.03f : -0.06f), dp(1));
+    }
+
+    /** Segment LED meter in a recessed well (input level). */
+    private LayerDrawable segmentMeterBg() {
+        Themes.Theme t = theme();
+        Drawable well = Material.meterWell(t, density());
+        Drawable segments = Material.segmentMeter(t, density());
+        ClipDrawable clipped = new ClipDrawable(segments, Gravity.LEFT,
+                ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(
+                new Drawable[]{well, clipped});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
+    }
+
+    /** CheckBox as a physical toggle switch with ON/OFF silk print. */
+    private void styleToggle(CheckBox box) {
+        Themes.Theme t = theme();
+        box.setTextColor(buttonTextColors(t.text));
+        box.setTextSize(14);
+        box.setButtonDrawable(Material.toggle(t, density()));
+        box.setPadding(dp(4), 0, dp(4), 0);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setMinHeight(dp(48));
+    }
+
+    /** RadioButton as an LED selector. */
+    private void styleRadio(RadioButton radio) {
+        radio.setButtonDrawable(Material.radioLed(theme(), density()));
+        radio.setGravity(Gravity.CENTER_VERTICAL);
+        radio.setMinHeight(dp(48));
+    }
+
+    /** Text input: carved-in inset with an inner top shadow. */
+    private Drawable inputBg() {
+        Themes.Theme t = theme();
+        int top = Material.shift(t.chassis, -0.075f);
+        int bottom = Material.shift(t.chassis, -0.012f);
+        return Material.inset(top, bottom,
+                Material.shift(t.hairline, t.dark ? 0.04f : -0.05f), dp(2),
+                Color.argb(t.dark ? 90 : 34, 0, 0, 0));
+    }
+
+    /** Record button face (matte ring, shaded disc, state mark). */
+    private Drawable recordButtonBg(boolean recording) {
+        float density = getResources().getDisplayMetrics().density;
+        boolean enabled = recordButton == null || recordButton.isEnabled();
+        return Material.recordButton(theme(), recording, enabled, density);
+    }
+
+    /** Slider / progress groove: inset track + gradient fill. */
+    private LayerDrawable grooveBg(int fillColor, int trackHeightPx) {
+        Themes.Theme t = theme();
+        int trackTop = Material.shift(t.pale, -0.045f);
+        int trackBottom = Material.shift(t.pale, 0.035f);
+        Drawable track = Material.inset(trackTop, trackBottom,
+                Material.shift(t.hairline, t.dark ? 0.04f : -0.05f),
+                trackHeightPx / 2, Color.argb(t.dark ? 90 : 30, 0, 0, 0));
+        Drawable fill = Material.gradient(
+                Material.shift(fillColor, 0.09f),
+                Material.shift(fillColor, -0.03f),
+                trackHeightPx / 2, 0, 0);
+        ClipDrawable clipped = new ClipDrawable(fill, Gravity.LEFT,
+                ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(
+                new Drawable[]{track, clipped});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
+    }
+
+    /** Fader: recessed groove, printed tick scale, cap with index line. */
+    private void styleSeekBar(SeekBar bar) {
+        Themes.Theme t = theme();
+        bar.setProgressDrawable(grooveBg(t.text, dp(5)));
+        bar.setMinHeight(dp(5));
+        bar.setMaxHeight(dp(5));
+        bar.setBackground(Material.tickStrip(t, density(), dp(14)));
+        StateListDrawable thumb = new StateListDrawable();
+        thumb.addState(new int[]{-android.R.attr.state_enabled},
+                Material.faderCap(t, false, dp(20), dp(30), density()));
+        thumb.addState(new int[]{},
+                Material.faderCap(t, true, dp(20), dp(30), density()));
+        bar.setThumb(thumb);
+        bar.setSplitTrack(false);
+        bar.setThumbOffset(dp(10));
+    }
+
     private LinearLayout.LayoutParams weightedLp(int leftMargin) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, dp(52), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(52), 1f);
         lp.leftMargin = leftMargin;
         return lp;
+    }
+
+    private RippleDrawable rippleBg(int color, int radiusPx) {
+        int ripple = theme().dark ? Color.WHITE : theme().text;
+        return new RippleDrawable(ColorStateList.valueOf(
+                Color.argb(36, Color.red(ripple), Color.green(ripple),
+                        Color.blue(ripple))),
+                roundedBg(color, radiusPx),
+                roundedBg(Color.WHITE, radiusPx));
     }
 
     private GradientDrawable roundedBg(int color, int radiusPx) {
@@ -468,27 +3812,240 @@ public class MainActivity extends Activity {
     }
 
     private void updateControls() {
-        boolean hasAudio = pcm != null && pcm.length > 0;
+        if (!playing && !recording && !editMode) {
+            setStatusText(tracks.isEmpty() ? "RECで録音開始"
+                    : "トラック " + tracks.size() + " 本");
+        }
+        if (editMode) updateEditBarState();
+        boolean hasAudio = !tracks.isEmpty() && timelineFrames() > 0;
+        boolean hasMix = mixPcm != null && mixFrames > 0;
+        boolean canAddTrack = tracks.size() < MAX_TRACKS;
         pauseRecordButton.setEnabled(recording);
-        pauseRecordButton.setAlpha(recording ? 1f : 0.4f);
         playButton.setEnabled(hasAudio && !recording && !exporting);
-        playButton.setAlpha(playButton.isEnabled() ? 1f : 0.4f);
-        importButton.setEnabled(!recording && !exporting);
-        trimStartBar.setEnabled(hasAudio && !recording);
-        trimEndBar.setEnabled(hasAudio && !recording);
-        exportButton.setEnabled(hasAudio && !recording && !exporting);
-        exportButton.setAlpha(exportButton.isEnabled() ? 1f : 0.4f);
+        importButton.setEnabled(!recording && !exporting && canAddTrack);
+        exportButton.setEnabled(hasMix && !recording && !exporting);
         shareVideoButton.setEnabled(lastVideoUri != null && !exporting);
-        shareVideoButton.setAlpha(shareVideoButton.isEnabled() ? 1f : 0.4f);
-        saveWavButton.setEnabled(hasAudio && !recording && !exporting);
-        saveWavButton.setAlpha(saveWavButton.isEnabled() ? 1f : 0.4f);
-        shareWavButton.setEnabled(hasAudio && !recording && !exporting);
-        shareWavButton.setAlpha(shareWavButton.isEnabled() ? 1f : 0.4f);
-        recordButton.setEnabled(!exporting);
-        recordButton.setText(recording ? "■" : "●");
+        saveAudioButton.setEnabled(hasMix && !recording && !exporting);
+        shareAudioButton.setEnabled(hasMix && !recording && !exporting);
+        recordButton.setEnabled(!exporting && (recording || canAddTrack));
+        if (exportKeyRef != null) {
+            exportKeyRef.setEnabled(hasAudio && !recording && !exporting);
+            exportKeyRef.setContentDescription(hasAudio
+                    ? "書き出しシートを開く。再度押すと閉じる"
+                    : "書き出し（音声なしのため不可）");
+        }
+        shareVideoButton.setText(lastVideoUri != null
+                ? "動画を共有" : "動画を共有⊘");
+        recordButton.setText("");
+        recordButton.setContentDescription(recording ? "録音を停止" : "録音を開始");
+        // Matte ink dot while idle, glossy red mark only while recording.
+        recordButton.setBackground(recordButtonBg(recording));
+        for (WaveformView w : waveforms()) {
+            if (w != null) w.setRecLed(recording && !recordPaused);
+        }
+        if (trackEditorButton != null) {
+            trackEditorButton.setEnabled(!tracks.isEmpty());
+        }
         pauseRecordButton.setText(recordPaused ? "再開" : "一時停止");
-        playButton.setText(playing ? "⏸ 一時停止" : "▶ 再生");
+        playButton.setText(playing ? "❚❚ 一時停止" : "▶ 再生");
+        if (mixPlayButton != null) {
+            mixPlayButton.setEnabled(playButton.isEnabled());
+            mixPlayButton.setText(playButton.getText());
+        }
+        if (recordDot != null) {
+            recordDot.setVisibility(recording ? View.VISIBLE : View.GONE);
+            if (recording && recordDotPulse == null) {
+                recordDotPulse = ObjectAnimator.ofFloat(recordDot, "alpha", 1f, 0.25f);
+                recordDotPulse.setDuration(500);
+                recordDotPulse.setRepeatMode(ValueAnimator.REVERSE);
+                recordDotPulse.setRepeatCount(ValueAnimator.INFINITE);
+                recordDotPulse.start();
+            } else if (!recording && recordDotPulse != null) {
+                recordDotPulse.cancel();
+                recordDotPulse = null;
+                recordDot.setAlpha(1f);
+            }
+        }
+        if (exportDot != null) {
+            exportDot.setVisibility(exporting ? View.VISIBLE : View.GONE);
+        }
         updateTrimLabel();
+        if (nextStepRow != null) {
+            nextStepRow.setVisibility(
+                    !tracks.isEmpty() && !recording ? View.VISIBLE : View.GONE);
+        }
+        if (mixEmptyCta != null) {
+            mixEmptyCta.setVisibility(tracks.isEmpty() ? View.VISIBLE : View.GONE);
+        }
+        if (exportSummaryLabel != null) {
+            if (tracks.isEmpty()) {
+                exportSummaryLabel.setText(
+                        "音声なし。録音か取り込みをしてください");
+            } else {
+                int[] trim = currentTrimFrames();
+                double sec = Math.max(0, trim[1] - trim[0]) / (double) SAMPLE_RATE;
+                String aspect = aspectId == 101 ? "1:1" : aspectId == 102 ? "16:9" : "9:16";
+                exportSummaryLabel.setText("トラック" + tracks.size()
+                        + "本 / " + WaveMath.formatTime(sec) + " / 動画 " + aspect
+                        + " " + videoFormatId.toUpperCase(Locale.US)
+                        + " / 音声 " + audioFormatId.toUpperCase(Locale.US));
+            }
+        }
+        if (mixRecordButton != null) {
+            mixRecordButton.setEnabled(!exporting && (recording || canAddTrack));
+            mixRecordButton.setText(recording ? "■ 停止" : "● 重ね録り");
+            mixRecordButton.setTextColor(buttonTextColors(
+                    recording ? Color.rgb(220, 38, 38) : theme().text));
+        }
+        if (mixStatusLabel != null && !recording) {
+            mixStatusLabel.setText(tracks.isEmpty() ? "トラックなし"
+                    : "トラック " + tracks.size() + " 本");
+        } else if (mixStatusLabel != null) {
+            mixStatusLabel.setText("重ね録り中…");
+        }
+    }
+
+    // ------------------------------------------------------------ mixdown
+
+    private final Runnable renderRunnable = this::renderMixNow;
+
+    /**
+     * Offline mixdown for waveform display / export / overdub.
+     * Debounced so slider drags do not queue full renders, and it
+     * never pauses playback: live preview runs through LiveMixer,
+     * which reads parameters directly with smoothing.
+     */
+    private void scheduleRender() {
+        if (!loadingProject) markDirty();
+        handler.removeCallbacks(renderRunnable);
+        handler.postDelayed(renderRunnable, 250);
+    }
+
+    private void renderMixNow() {
+        if (rendering) {
+            renderQueued.set(true);
+            return;
+        }
+        rendering = true;
+        List<Mixer.Track> snapshot = new ArrayList<>(tracks);
+        playbackSnapshot = snapshot;
+        Mixer.Master masterSnapshot = new Mixer.Master();
+        masterSnapshot.normalize = false; // applied below / loudness in Mixer
+        masterSnapshot.fadeInSec = master.fadeInSec;
+        masterSnapshot.fadeOutSec = master.fadeOutSec;
+        masterSnapshot.glue = master.glue;
+        masterSnapshot.limiter = master.limiter;
+        masterSnapshot.loudness = master.loudness;
+        masterSnapshot.targetLufs = master.targetLufs;
+        masterSnapshot.eqLowDb = master.eqLowDb;
+        masterSnapshot.eqMidDb = master.eqMidDb;
+        masterSnapshot.eqHighDb = master.eqHighDb;
+        final boolean normalize = master.normalize && !master.loudness;
+        new Thread(() -> {
+            float[] mixed = Mixer.render(snapshot, SAMPLE_RATE, masterSnapshot);
+            float peak = 0f;
+            for (float v : mixed) peak = Math.max(peak, Math.abs(v));
+            // Live preview gain (ramped inside LiveMixer): match the
+            // offline target — loudness -8.5 LUFS or peak -1 dB.
+            if (masterSnapshot.loudness) {
+                double lufs = Mixer.measureLufs(mixed, SAMPLE_RATE);
+                double gain = Math.pow(10,
+                        (masterSnapshot.targetLufs - lufs) / 20.0);
+                if (peak > 0) gain = Math.min(gain, 0.89 / peak);
+                liveNormGain = Math.max(0.05, Math.min(8.0, gain));
+            } else {
+                liveNormGain = peak > 0 ? 0.89 / peak : 1.0;
+            }
+            if (normalize && peak > 0) {
+                float scale = 0.89f / peak;
+                for (int i = 0; i < mixed.length; i++) mixed[i] *= scale;
+            }
+            short[] pcm16 = Mixer.toPcm16(mixed);
+            handler.post(() -> {
+                rendering = false;
+                mixPcm = pcm16.length == 0 ? null : pcm16;
+                mixFrames = pcm16.length / 2;
+                if (mixPcm != null) {
+                    refreshWaveformForMix();
+                } else if (!playing) {
+                    setWaveformPeaks(new float[0]);
+                    setWaveformPlayFraction(-1f);
+                    setTimeText("0:00 / 0:00");
+                }
+                updateControls();
+                if (renderQueued.getAndSet(false)) scheduleRender();
+            });
+        }, "mixer").start();
+    }
+
+    private int timelineFrames() {
+        int frames = LiveMixer.totalFrames(tracks, SAMPLE_RATE);
+        return frames > 0 ? frames : mixFrames;
+    }
+
+    private void refreshWaveformForMix() {
+        if (mixPcm == null || mixFrames == 0) return;
+        setWaveformLive(false);
+        setWaveformPeaks(WaveMath.peaksStereo(mixPcm, 0, mixFrames, 120));
+        int[] trim = currentTrimFrames();
+        setWaveformTrim(trim[0] / (float) timelineFrames(), trim[1] / (float) timelineFrames());
+        setWaveformPlayFraction(playPosFrames / (float) Math.max(1, timelineFrames()));
+        updateTimeLabel();
+        updateTrimLabel();
+    }
+
+    private int[] currentTrimFrames() {
+        int total = timelineFrames();
+        if (total <= 0) return new int[]{0, 0};
+        return WaveMath.trimFrames(total, trimStartPermille,
+                trimEndPermille, SAMPLE_RATE / 10);
+    }
+
+    private void onSilenceCut() {
+        if (mixPcm == null || mixFrames == 0) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        int[] range = Mixer.detectSilence(mixPcm, SAMPLE_RATE, -45, 120);
+        trimStartPermille = (int) Math.round(range[0] * 1000.0 / mixFrames);
+        trimEndPermille = (int) Math.round(range[1] * 1000.0 / mixFrames);
+        markDirty();
+        int[] trim = currentTrimFrames();
+        setWaveformTrim(trim[0] / (float) timelineFrames(), trim[1] / (float) timelineFrames());
+        seekTo(trim[0]);
+        updateTrimLabel();
+        updateTimeLabel();
+        setStatusText("無音カット候補（"
+                + WaveMath.formatTime(range[0] / (double) SAMPLE_RATE) + " 〜 "
+                + WaveMath.formatTime(range[1] / (double) SAMPLE_RATE)
+                + "）波形で確認して適用");
+        enterTrimMode();
+    }
+
+    private void updateTrimLabel() {
+        if (trimLabel == null) return;
+        int[] trim = currentTrimFrames();
+        if (timelineFrames() <= 0) {
+            trimLabel.setText("トリミング");
+            return;
+        }
+        trimLabel.setText("トリミング　範囲 "
+                + WaveMath.formatTime(trim[0] / (double) SAMPLE_RATE)
+                + " 〜 " + WaveMath.formatTime(trim[1] / (double) SAMPLE_RATE)
+                + "（" + WaveMath.formatTime(
+                        (trim[1] - trim[0]) / (double) SAMPLE_RATE) + "）");
+    }
+
+    private void updateTimeLabel() {
+        if (recording || timeLabel == null) return;
+        if (mixFrames <= 0) {
+            setTimeText("0:00 / 0:00");
+            return;
+        }
+        int[] trim = currentTrimFrames();
+        double pos = Math.max(0, playPosFrames - trim[0]) / (double) SAMPLE_RATE;
+        double total = (trim[1] - trim[0]) / (double) SAMPLE_RATE;
+        setTimeText(WaveMath.formatTime(pos) + " / " + WaveMath.formatTime(total));
     }
 
     // ------------------------------------------------------------- recording
@@ -496,6 +4053,15 @@ public class MainActivity extends Activity {
     private void onRecordButton() {
         if (recording) {
             stopRecordingInternal(true);
+            return;
+        }
+        if (recordMode == 0 && tracks.size() >= MAX_TRACKS) {
+            toast("トラックは最大" + MAX_TRACKS + "本です");
+            return;
+        }
+        if (recordMode != 0
+                && (selectedTrack < 0 || selectedTrack >= tracks.size())) {
+            toast("先に対象レーンを選んでください");
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -516,6 +4082,18 @@ public class MainActivity extends Activity {
             startRecording();
         } else if (requestCode == REQ_RECORD) {
             toast("マイク権限が必要です");
+        } else if (requestCode == REQ_NOTIFICATIONS) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            McpServer server = McpService.server;
+            boolean mcpActive = (server != null && server.isRunning())
+                    || mcpRemoteEnabled();
+            if (!granted && mcpActive
+                    && McpService.notice.isEmpty()) {
+                McpService.notice = "通知OFFのため常駐通知は"
+                        + "出ません（接続は動作中）";
+            }
+            refreshMcpLabels();
         }
     }
 
@@ -527,9 +4105,6 @@ public class MainActivity extends Activity {
             toast("この端末では48kHz録音が使えません");
             return;
         }
-        // Prefer UNPROCESSED (no AGC/noise suppression — better for singing)
-        // only when the device explicitly reports support; else plain MIC.
-        // VOICE_RECOGNITION is avoided: it applies speech processing.
         AudioManager audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         boolean unprocessedSupported = audioManager != null && "true".equals(
                 audioManager.getProperty(
@@ -547,25 +4122,61 @@ public class MainActivity extends Activity {
         }
         audioRecord = record;
         recordBuffer = new AudioImporter.GrowableShorts();
+        recordTargetTrack = recordMode != 0
+                && selectedTrack >= 0 && selectedTrack < tracks.size()
+                ? tracks.get(selectedTrack) : null;
+        punchStartFrame = playPosFrames;
+        if (recordMode == 2) {
+            int[] trim = currentTrimFrames();
+            loopRecorder = new Takes.LoopRecorder(trim[0], trim[1]);
+        } else {
+            loopRecorder = null;
+        }
         recording = true;
         recordPaused = false;
         currentLevel = 0f;
-        waveform.setLive(true);
-        waveform.setPlayFraction(-1f);
-        waveform.setPeaks(new float[0]);
-        statusLabel.setText("録音中…");
+        setWaveformLive(true);
+        setWaveformPlayFraction(-1f);
+        setWaveformPeaks(new float[0]);
+        setStatusText(countIn ? "カウントイン…"
+                : recordMode == 1 ? "パンチイン録音中…"
+                : recordMode == 2 ? "ループ録音中…（止めるとテイクが貯まります）"
+                : "録音中…");
         startRecordPulse();
         updateControls();
 
+        final boolean overdub = !tracks.isEmpty() && mixPcm != null;
+        short[] overdubSlice = overdub ? mixPcm : null;
+        if (overdub && recordMode == 2) {
+            int[] trim = currentTrimFrames();
+            int from = Math.max(0, Math.min(mixFrames, trim[0]));
+            int to = Math.max(from, Math.min(mixFrames, trim[1]));
+            overdubSlice = new short[(to - from) * 2];
+            System.arraycopy(mixPcm, from * 2, overdubSlice, 0,
+                    overdubSlice.length);
+        }
+        final short[] overdubPcm = overdubSlice;
         recordThread = new Thread(() -> {
-            short[] chunk = new short[2048];
             try {
+                if (countIn) {
+                    playCountIn();
+                    if (!recording) return;
+                }
                 audioRecord.startRecording();
+                if (overdub) startOverdubPlayback(overdubPcm, recordMode == 2);
+                handler.post(() -> {
+                    if (recording) setStatusText(overdub
+                            ? "重ね録り中…（ヘッドホン推奨）" : "録音中…");
+                });
+                short[] chunk = new short[2048];
                 while (recording) {
                     int read = audioRecord.read(chunk, 0, chunk.length);
                     if (read > 0) {
                         if (!recordPaused) {
                             recordBuffer.addAll(chunk, 0, read);
+                            if (loopRecorder != null) {
+                                loopRecorder.feed(chunk, 0, read);
+                            }
                             currentLevel = WaveMath.rms(chunk, 0, read);
                             if (recordBuffer.size() >= MAX_FRAMES) {
                                 handler.post(() -> {
@@ -596,6 +4207,103 @@ public class MainActivity extends Activity {
         recordThread.start();
     }
 
+    /** Three click tones (3-2-1), 600 ms apart, before capture starts. */
+    private void playCountIn() throws InterruptedException {
+        int minBuffer = AudioTrack.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack click = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(Math.max(minBuffer, SAMPLE_RATE / 2))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        try {
+            click.play();
+            for (int beat = 3; beat >= 1 && recording; beat--) {
+                final int b = beat;
+                handler.post(() -> {
+                    if (recording) setStatusText("カウントイン " + b);
+                });
+                double freq = beat == 1 ? 1320 : 880;
+                int frames = SAMPLE_RATE * 80 / 1000;
+                short[] tone = new short[frames];
+                for (int i = 0; i < frames; i++) {
+                    double env = 1.0 - (double) i / frames;
+                    tone[i] = (short) (Math.sin(2 * Math.PI * freq * i / SAMPLE_RATE)
+                            * 12000 * env);
+                }
+                click.write(tone, 0, frames);
+                Thread.sleep(600);
+            }
+        } finally {
+            try { click.stop(); } catch (Exception ignored) {}
+            click.release();
+        }
+    }
+
+    private void startOverdubPlayback(short[] stereoPcm) {
+        startOverdubPlayback(stereoPcm, false);
+    }
+
+    private void startOverdubPlayback(short[] stereoPcm, boolean loop) {
+        stopOverdub();
+        int minBuffer = AudioTrack.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        overdubTrack = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(Math.max(minBuffer * 2, SAMPLE_RATE * 2))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        overdubPlaying = true;
+        overdubTrack.play();
+        overdubThread = new Thread(() -> {
+            int pos = 0;
+            while (overdubPlaying && pos < stereoPcm.length) {
+                if (loop && pos >= stereoPcm.length) pos = 0;
+                if (recordPaused) {
+                    try { Thread.sleep(50); } catch (InterruptedException e) { break; }
+                    continue;
+                }
+                int n = Math.min(4096, stereoPcm.length - pos);
+                int written = overdubTrack.write(stereoPcm, pos, n);
+                if (written > 0) pos += written;
+                else if (written < 0) break;
+            }
+        }, "overdub");
+        overdubThread.start();
+    }
+
+    private void stopOverdub() {
+        overdubPlaying = false;
+        if (overdubTrack != null) {
+            try { overdubTrack.pause(); overdubTrack.flush(); } catch (Exception ignored) {}
+        }
+        if (overdubThread != null) {
+            try { overdubThread.join(500); } catch (InterruptedException ignored) {}
+            overdubThread = null;
+        }
+        if (overdubTrack != null) {
+            try { overdubTrack.stop(); } catch (Exception ignored) {}
+            overdubTrack.release();
+            overdubTrack = null;
+        }
+    }
+
     private AudioRecord createAudioRecord(int source, int minBuffer) {
         try {
             AudioRecord record = new AudioRecord(source, SAMPLE_RATE,
@@ -618,19 +4326,30 @@ public class MainActivity extends Activity {
         handler.post(() -> {
             if (!recording || recordBuffer == null) return;
             double elapsed = recordBuffer.size() / (double) SAMPLE_RATE;
-            timeLabel.setText(WaveMath.formatTime(elapsed));
+            setTimeText(WaveMath.formatTime(elapsed));
             levelBar.setProgress(Math.min(100, Math.round(currentLevel * 160)));
-            // Live waveform: last ~10 seconds.
+            if (waveform != null) waveform.setInputLevel(currentLevel);
             short[] tail = recordBuffer.tail(SAMPLE_RATE * 10);
-            waveform.setPeaks(WaveMath.peaks(tail, 0, tail.length, 90));
-            statusLabel.setText(recordPaused ? "一時停止中" : "録音中…");
+            setWaveformPeaks(WaveMath.peaks(tail, 0, tail.length, 90));
+            if (!recordPaused) {
+                maybeUpdatePitch(tail, Math.max(0, tail.length - Pitch.FRAME_SIZE));
+            }
+            if (!recordPaused) {
+                setStatusText(tracks.isEmpty() ? "録音中…" : "重ね録り中…（ヘッドホン推奨）");
+            }
         });
     }
 
     private void onPauseRecordButton() {
         if (!recording) return;
         recordPaused = !recordPaused;
-        statusLabel.setText(recordPaused ? "一時停止中" : "録音中…");
+        if (overdubTrack != null) {
+            try {
+                if (recordPaused) overdubTrack.pause();
+                else overdubTrack.play();
+            } catch (Exception ignored) {}
+        }
+        setStatusText(recordPaused ? "一時停止中" : "録音中…");
         updateControls();
     }
 
@@ -639,8 +4358,9 @@ public class MainActivity extends Activity {
         recording = false;
         recordPaused = false;
         stopRecordPulse();
+        stopOverdub();
         if (recordThread != null) {
-            try { recordThread.join(1000); } catch (InterruptedException ignored) {}
+            try { recordThread.join(1500); } catch (InterruptedException ignored) {}
             recordThread = null;
         }
         if (audioRecord != null) {
@@ -649,36 +4369,67 @@ public class MainActivity extends Activity {
             audioRecord = null;
         }
         levelBar.setProgress(0);
-        waveform.setLive(false);
-        if (keepAudio && recordBuffer != null && recordBuffer.size() > SAMPLE_RATE / 4) {
-            short[] recorded = recordBuffer.snapshot();
-            sourceName = "rec_" + timestamp();
-            // Persist as WAV inside the app right away.
-            try {
-                File dir = new File(getFilesDir(), "recordings");
-                if (!dir.exists()) dir.mkdirs();
-                writeWav(new File(dir, sourceName + ".wav"),
-                        recorded, 0, recorded.length);
-            } catch (IOException ignored) {
-                // In-memory audio still usable for playback/export.
+        setWaveformLive(false);
+        if (keepAudio && recordMode == 2 && loopRecorder != null
+                && recordTargetTrack != null) {
+            loopRecorder.finish(SAMPLE_RATE / 4);
+            int added = loopRecorder.takes.size();
+            recordTargetTrack.takes.addAll(loopRecorder.takes);
+            if (!loopRecorder.takes.isEmpty()) {
+                // Latest pass becomes the sounding take; earlier
+                // passes stay available for comping.
+                recordTargetTrack.pcm =
+                        loopRecorder.takes.get(added - 1).pcm.clone();
+                recordTargetTrack.pcmDirty = true;
             }
-            setLoadedAudio(recorded, "録音完了。トリミングして書き出そう");
+            loopRecorder = null;
+            rebuildTrackUi();
+            scheduleRender();
+            setStatusText("ループ録音完了（テイク" + added + "件を追加）");
+            toast("テイク" + added + "件を貯めました");
+        } else if (keepAudio && recordMode == 1 && recordBuffer != null
+                && recordBuffer.size() > SAMPLE_RATE / 4
+                && recordTargetTrack != null) {
+            short[] recorded = recordBuffer.snapshot();
+            int offsetFrames = recordTargetTrack.offsetMs * SAMPLE_RATE / 1000;
+            recordTargetTrack.takes.add(new Takes.Take(
+                    "パンチイン前" + (recordTargetTrack.takes.size() + 1),
+                    recordTargetTrack.pcm.clone()));
+            recordTargetTrack.pcm = Takes.punchIn(
+                    recordTargetTrack.pcm, recorded,
+                    Math.max(0, punchStartFrame - offsetFrames),
+                    SAMPLE_RATE, 0.01);
+            recordTargetTrack.pcmDirty = true;
+            rebuildTrackUi();
+            scheduleRender();
+            setStatusText("パンチイン完了（元の音はテイクに保持）");
+            toast("パンチインしました");
+        } else if (keepAudio && recordBuffer != null && recordBuffer.size() > SAMPLE_RATE / 4
+                && tracks.size() < MAX_TRACKS) {
+            short[] recorded = recordBuffer.snapshot();
+            String name = "録音" + (tracks.size() + 1);
+            tracks.add(new Mixer.Track(name, recorded));
+            selectedTrack = tracks.size() - 1;
+            lastVideoUri = null;
+            lastAudioUri = null;
+            rebuildTrackUi();
+            scheduleRender();
+            setStatusText("トラックを追加しました（" + tracks.size() + "本）");
         } else {
-            statusLabel.setText(keepAudio ? "短すぎるので破棄しました" : "録音を中止しました");
-            if (pcm != null) refreshWaveformForLoaded();
-            updateControls();
+            setStatusText(keepAudio ? "短すぎるので破棄しました" : "録音を中止しました");
+            if (mixPcm != null) refreshWaveformForMix();
         }
         recordBuffer = null;
+        updateControls();
     }
 
     private void startRecordPulse() {
         stopRecordPulse();
-        recordPulse = ObjectAnimator.ofFloat(recordButton, "scaleX", 1f, 1.12f);
-        recordPulse.setDuration(550);
+        // The lit red dot + REC LED carry the state; no motion needed.
+        recordPulse = ObjectAnimator.ofFloat(recordButton, "alpha", 1f, 1f);
+        recordPulse.setDuration(900);
         recordPulse.setRepeatMode(ValueAnimator.REVERSE);
         recordPulse.setRepeatCount(ValueAnimator.INFINITE);
-        recordPulse.addUpdateListener(anim ->
-                recordButton.setScaleY((Float) anim.getAnimatedValue()));
         recordPulse.start();
     }
 
@@ -687,100 +4438,46 @@ public class MainActivity extends Activity {
             recordPulse.cancel();
             recordPulse = null;
         }
-        recordButton.setScaleX(1f);
-        recordButton.setScaleY(1f);
+        if (recordButton != null) {
+            recordButton.setAlpha(1f);
+        }
     }
 
     // -------------------------------------------------------------- playback
 
-    private void setLoadedAudio(short[] audio, String status) {
-        stopPlayback();
-        pcm = audio;
-        lastVideoUri = null;
-        lastWavUri = null;
-        trimStartBar.setProgress(0);
-        trimEndBar.setProgress(1000);
-        playPosFrames = 0;
-        refreshWaveformForLoaded();
-        statusLabel.setText(status);
-        updateControls();
-    }
-
-    private void refreshWaveformForLoaded() {
-        if (pcm == null) return;
-        waveform.setLive(false);
-        waveform.setPeaks(WaveMath.peaks(pcm, 0, pcm.length, 120));
-        int[] trim = currentTrimFrames();
-        waveform.setTrim(trim[0] / (float) pcm.length, trim[1] / (float) pcm.length);
-        waveform.setPlayFraction(playPosFrames / (float) pcm.length);
-        updateTimeLabel();
-    }
-
-    private int[] currentTrimFrames() {
-        if (pcm == null) return new int[]{0, 0};
-        return WaveMath.trimFrames(pcm.length, trimStartBar.getProgress(),
-                trimEndBar.getProgress(), SAMPLE_RATE / 10);
-    }
-
-    private void onTrimChanged(SeekBar changed) {
-        if (pcm == null) return;
-        // Keep at least ~0.1s between the handles.
-        int minGap = Math.max(1, 1000 * (SAMPLE_RATE / 10) / Math.max(1, pcm.length));
-        if (changed == trimStartBar
-                && trimStartBar.getProgress() > trimEndBar.getProgress() - minGap) {
-            trimStartBar.setProgress(Math.max(0, trimEndBar.getProgress() - minGap));
-        }
-        if (changed == trimEndBar
-                && trimEndBar.getProgress() < trimStartBar.getProgress() + minGap) {
-            trimEndBar.setProgress(Math.min(1000, trimStartBar.getProgress() + minGap));
-        }
-        int[] trim = currentTrimFrames();
-        waveform.setTrim(trim[0] / (float) pcm.length, trim[1] / (float) pcm.length);
-        if (playPosFrames < trim[0] || playPosFrames >= trim[1]) {
-            seekTo(trim[0]);
-        }
-        updateTrimLabel();
-        updateTimeLabel();
-    }
-
-    private void updateTrimLabel() {
-        if (pcm == null) {
-            trimLabel.setText("");
-            return;
-        }
-        int[] trim = currentTrimFrames();
-        trimLabel.setText("範囲 " + WaveMath.formatTime(trim[0] / (double) SAMPLE_RATE)
-                + " 〜 " + WaveMath.formatTime(trim[1] / (double) SAMPLE_RATE)
-                + "（" + WaveMath.formatTime((trim[1] - trim[0]) / (double) SAMPLE_RATE)
-                + "）");
-    }
-
-    private void updateTimeLabel() {
-        if (recording) return;
-        if (pcm == null) {
-            timeLabel.setText("0:00 / 0:00");
-            return;
-        }
-        int[] trim = currentTrimFrames();
-        double pos = Math.max(0, playPosFrames - trim[0]) / (double) SAMPLE_RATE;
-        double total = (trim[1] - trim[0]) / (double) SAMPLE_RATE;
-        timeLabel.setText(WaveMath.formatTime(pos) + " / " + WaveMath.formatTime(total));
-    }
-
     private void onPlayButton() {
-        if (pcm == null) return;
-        if (playing) {
-            pausePlayback();
-        } else {
-            startPlayback();
-        }
+        if (tracks.isEmpty()) return;
+        if (playing) pausePlayback();
+        else startPlayback();
         updateControls();
+    }
+
+    private void updateLoopButton() {
+        Themes.Theme t = theme();
+        for (Button b : new Button[]{loopButton, mixLoopButton}) {
+            if (b == null) continue;
+            b.setText(loopPlayback ? "↻ ループ中" : "↻ ループ");
+            b.setPaintFlags(loopPlayback
+                    ? b.getPaintFlags()
+                            | android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                    : b.getPaintFlags()
+                            & ~android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            b.setTextColor(buttonTextColors(loopPlayback ? t.onInk : t.keyText));
+            b.setBackground(chipBg(loopPlayback));
+            flatButton(b);
+        }
     }
 
     private void ensureAudioTrack() {
         if (audioTrack != null) return;
         int minBuffer = AudioTrack.getMinBufferSize(SAMPLE_RATE,
-                AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        // Generous buffer so the writer thread never starves the DAC
+        // while the UI is busy; size selectable in settings.
+        double bufferSec = bufferSizeIndex == 0 ? 0.12
+                : bufferSizeIndex == 2 ? 0.60 : 0.30;
+        int bufferBytes = Math.max(minBuffer * 2,
+                (int) (SAMPLE_RATE * bufferSec) * 4);
         audioTrack = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -788,40 +4485,76 @@ public class MainActivity extends Activity {
                         .build())
                 .setAudioFormat(new AudioFormat.Builder()
                         .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .build())
-                .setBufferSizeInBytes(Math.max(minBuffer * 2, SAMPLE_RATE))
+                .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
     }
 
+    /**
+     * Live playback: a dedicated thread renders small blocks through
+     * LiveMixer, reading track parameters as they change. Adjusting
+     * the mix during playback therefore never stops, restarts or
+     * re-renders anything; parameter steps are smoothed inside
+     * LiveMixer so there are no clicks.
+     */
     private void startPlayback() {
-        int[] trim = currentTrimFrames();
+        if (tracks.isEmpty()) return;
+        int[] trim = effectivePlayRange();
+        if (trim[1] <= trim[0]) return;
         if (playPosFrames < trim[0] || playPosFrames >= trim[1] - 1) {
             playPosFrames = trim[0];
         }
         ensureAudioTrack();
+        playbackSnapshot = new ArrayList<>(tracks);
+        liveMixer.bind(playbackSnapshot);
+        liveMixer.resetForSeek();
         playing = true;
+        writerDone = false;
         writerPosFrames = playPosFrames;
+        cumulativeWritten = 0;
+        synchronized (playSegments) { playSegments.clear(); }
         headBasePosition = audioTrack.getPlaybackHeadPosition();
         headBaseFrames = playPosFrames;
         audioTrack.play();
-        statusLabel.setText("再生中…");
+        setStatusText(effectiveLoop() ? "ループ再生中…" : "再生中…");
         playThread = new Thread(() -> {
-            short[] chunk = new short[2048];
-            while (playing && pcm != null) {
-                int[] t = currentTrimFrames();
-                int remaining = t[1] - writerPosFrames;
-                if (remaining <= 0) break;
-                int n = Math.min(chunk.length, remaining);
-                System.arraycopy(pcm, writerPosFrames, chunk, 0, n);
-                int written = audioTrack.write(chunk, 0, n);
-                if (written > 0) {
-                    writerPosFrames += written;
-                } else if (written < 0) {
+            final int blockFrames = 1024;
+            short[] block = new short[blockFrames * 2];
+            while (playing) {
+                int[] t = effectivePlayRange();
+                if (t[1] <= t[0]) break;
+                if (writerPosFrames < t[0] || writerPosFrames >= t[1]) {
+                    if (!effectiveLoop()) break;
+                    writerPosFrames = t[0];
+                }
+                int n = Math.min(blockFrames, t[1] - writerPosFrames);
+                double gainTarget = master.normalize ? liveNormGain : 1.0;
+                liveMixer.renderBlock(playbackSnapshot, master, gainTarget,
+                        writerPosFrames, n, timelineFrames(), block);
+                int written = 0;
+                while (playing && written < n * 2) {
+                    int w = audioTrack.write(block, written, n * 2 - written);
+                    if (w > 0) written += w;
+                    else if (w < 0) break;
+                }
+                if (written < n * 2) break;
+                synchronized (playSegments) {
+                    playSegments.addLast(new long[]{
+                            cumulativeWritten, cumulativeWritten + n,
+                            writerPosFrames, writerPosFrames + n});
+                    while (playSegments.size() > 512) playSegments.removeFirst();
+                }
+                cumulativeWritten += n;
+                int next = LiveMixer.advancePosition(
+                        writerPosFrames, n, t[0], t[1], effectiveLoop());
+                if (next < 0) {
+                    writerDone = true;
                     break;
                 }
+                writerPosFrames = next;
             }
         }, "player");
         playThread.start();
@@ -831,21 +4564,42 @@ public class MainActivity extends Activity {
     private final Runnable playheadUpdater = new Runnable() {
         @Override
         public void run() {
-            if (!playing || pcm == null || audioTrack == null) return;
-            int[] trim = currentTrimFrames();
-            int head = audioTrack.getPlaybackHeadPosition();
-            int audible = headBaseFrames + Math.max(0, head - headBasePosition);
-            playPosFrames = WaveMath.clamp(audible, trim[0], trim[1]);
-            waveform.setPlayFraction(playPosFrames / (float) pcm.length);
+            if (!playing || audioTrack == null) return;
+            int[] trim = effectivePlayRange();
+            long audibleCum = (long) audioTrack.getPlaybackHeadPosition()
+                    - headBasePosition;
+            if (audibleCum < 0) audibleCum = 0;
+            int audiblePos = headBaseFrames;
+            synchronized (playSegments) {
+                for (long[] seg : playSegments) {
+                    if (audibleCum >= seg[0] && audibleCum < seg[1]) {
+                        audiblePos = (int) (seg[2] + (audibleCum - seg[0]));
+                        break;
+                    }
+                    if (audibleCum >= seg[1]) audiblePos = (int) seg[3];
+                }
+            }
+            playPosFrames = WaveMath.clamp(audiblePos, trim[0], trim[1]);
+            if (selectedTrack >= 0 && selectedTrack < tracks.size()) {
+                Mixer.Track sel = tracks.get(selectedTrack);
+                int local = playPosFrames
+                        - sel.offsetMs * SAMPLE_RATE / 1000;
+                maybeUpdatePitch(sel.pcm, local);
+            }
+            setWaveformPlayFraction(
+                    playPosFrames / (float) Math.max(1, timelineFrames()));
             updateTimeLabel();
-            boolean writerDone = writerPosFrames >= trim[1];
-            if (writerDone && audible >= trim[1] - SAMPLE_RATE / 20) {
-                // Reached the end: stop and rewind to trim start.
+            if (writerDone && audibleCum >= cumulativeWritten - SAMPLE_RATE / 20) {
                 pausePlayback();
+                if (editRangeActive && !editRangeLoop) {
+                    editRangeActive = false;
+                }
+                updateEditBarState();
                 playPosFrames = trim[0];
-                waveform.setPlayFraction(playPosFrames / (float) pcm.length);
+                setWaveformPlayFraction(
+                        playPosFrames / (float) Math.max(1, timelineFrames()));
                 updateTimeLabel();
-                statusLabel.setText("再生終了");
+                setStatusText("再生終了");
                 updateControls();
                 return;
             }
@@ -866,8 +4620,9 @@ public class MainActivity extends Activity {
             try { playThread.join(500); } catch (InterruptedException ignored) {}
             playThread = null;
         }
-        if (pcm != null) {
-            waveform.setPlayFraction(playPosFrames / (float) pcm.length);
+        if (timelineFrames() > 0) {
+            setWaveformPlayFraction(
+                    playPosFrames / (float) Math.max(1, timelineFrames()));
             updateTimeLabel();
         }
     }
@@ -884,11 +4639,12 @@ public class MainActivity extends Activity {
     }
 
     private void seekTo(int frame) {
-        if (pcm == null) return;
+        if (tracks.isEmpty() || timelineFrames() == 0) return;
         boolean wasPlaying = playing;
         if (wasPlaying) pausePlayback();
         playPosFrames = frame;
-        waveform.setPlayFraction(playPosFrames / (float) pcm.length);
+        setWaveformPlayFraction(
+                playPosFrames / (float) Math.max(1, timelineFrames()));
         updateTimeLabel();
         if (wasPlaying) startPlayback();
     }
@@ -896,6 +4652,10 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- import
 
     private void onImportButton() {
+        if (tracks.size() >= MAX_TRACKS) {
+            toast("トラックは最大" + MAX_TRACKS + "本です");
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("audio/*");
@@ -905,28 +4665,72 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_IMPORT || resultCode != RESULT_OK
-                || data == null || data.getData() == null) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
+        if (requestCode == REQ_HANDOFF_IMPORT) {
+            Uri uri = data.getData();
+            setStatusText("受け渡しファイルを読み込み中…");
+            new Thread(() -> {
+                try (java.io.InputStream in =
+                             getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IOException("ファイルを開けませんでした");
+                    Handoff.Project project = Handoff.read(in);
+                    handler.post(() -> applyHandoffProject(project));
+                } catch (Exception e) {
+                    handler.post(() -> {
+                        setStatusText("受け渡し読み込みに失敗しました");
+                        toast("読み込み失敗: " + e.getMessage());
+                    });
+                }
+            }, "handoff-import").start();
+            return;
+        }
+        if (requestCode == REQ_REFERENCE_IMPORT) {
+            Uri uri = data.getData();
+            setStatusText("リファレンスを取り込み中…");
+            new Thread(() -> {
+                try {
+                    short[] decoded = AudioImporter.decode(this, uri);
+                    handler.post(() -> applyReferenceMastering(decoded));
+                } catch (Exception e) {
+                    handler.post(() -> {
+                        setStatusText("リファレンス取り込みに失敗しました");
+                        toast("取り込み失敗: " + e.getMessage());
+                    });
+                }
+            }, "reference-import").start();
+            return;
+        }
+        if (requestCode != REQ_IMPORT) return;
         Uri uri = data.getData();
         String displayName = queryDisplayName(uri);
-        statusLabel.setText("取り込み中…");
+        setStatusText("取り込み中…");
         importButton.setEnabled(false);
         new Thread(() -> {
             try {
                 short[] decoded = AudioImporter.decode(this, uri);
                 handler.post(() -> {
-                    sourceName = stripExtension(displayName);
-                    if (titleInput.getText().toString().trim().isEmpty()
-                            && !sourceName.isEmpty()) {
-                        titleInput.setText(sourceName);
+                    String name = stripExtension(displayName);
+                    if (name.isEmpty()) name = "取り込み" + (tracks.size() + 1);
+                    if (titleText.trim().isEmpty()) {
+                        titleText = name;
+                        if (titleInput != null) titleInput.setText(name);
                     }
-                    setLoadedAudio(decoded, "取り込み完了。トリミングして書き出そう");
+                    if (tracks.size() < MAX_TRACKS) {
+                        tracks.add(new Mixer.Track(name, decoded));
+                        selectedTrack = tracks.size() - 1;
+                        lastVideoUri = null;
+                        lastAudioUri = null;
+                        rebuildTrackUi();
+                        scheduleRender();
+                        setStatusText("トラックを追加しました（" + tracks.size() + "本）");
+                    }
+                    updateControls();
                 });
             } catch (Exception e) {
                 handler.post(() -> {
-                    statusLabel.setText("取り込みに失敗しました");
+                    setStatusText("取り込みに失敗しました");
                     toast("取り込み失敗: " + e.getMessage());
                     updateControls();
                 });
@@ -953,45 +4757,99 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- export
 
-    private void onExportButton() {
-        if (pcm == null || exporting) return;
+    private Formats.VideoFormatInfo selectedVideoFormat() {
+        for (Formats.VideoFormatInfo f : Formats.videoFormats()) {
+            if (f.id.equals(videoFormatId) && f.available) return f;
+        }
+        for (Formats.VideoFormatInfo f : Formats.videoFormats()) {
+            if (f.available) return f;
+        }
+        return null;
+    }
+
+    private Formats.AudioFormatInfo selectedAudioFormat() {
+        for (Formats.AudioFormatInfo f : Formats.audioFormats()) {
+            if (f.id.equals(audioFormatId) && f.available) return f;
+        }
+        for (Formats.AudioFormatInfo f : Formats.audioFormats()) {
+            if (f.available) return f;
+        }
+        return null;
+    }
+
+    private java.util.List<VideoExporter.Lane> buildExportLanes() {
+        java.util.List<VideoExporter.Lane> lanes = new java.util.ArrayList<>();
+        boolean anySolo = false;
+        for (Mixer.Track tr : tracks) if (tr.solo) anySolo = true;
+        for (Mixer.Track tr : tracks) {
+            int peaksPerSec = 20;
+            int count = Math.max(1,
+                    (int) Math.ceil(tr.pcm.length / (double) SAMPLE_RATE
+                            * peaksPerSec));
+            float[] peaks = new float[count];
+            int per = Math.max(1, SAMPLE_RATE / peaksPerSec);
+            for (int i = 0; i < count; i++) {
+                int from = i * per;
+                int to = Math.min(tr.pcm.length, from + per);
+                int peak = 0;
+                for (int k = from; k < to; k++) {
+                    peak = Math.max(peak, Math.abs(tr.pcm[k]));
+                }
+                peaks[i] = peak / 32768f;
+            }
+            lanes.add(new VideoExporter.Lane(tr.name, peaks, peaksPerSec,
+                    tr.offsetMs / 1000.0,
+                    tr.pcm.length / (double) SAMPLE_RATE,
+                    !tr.mute && (!anySolo || tr.solo)));
+        }
+        return lanes;
+    }
+
+    private void onExportVideoButton() {
+        if (mixPcm == null || exporting) return;
+        Formats.VideoFormatInfo format = selectedVideoFormat();
+        if (format == null) {
+            toast("使える動画形式がありません");
+            return;
+        }
         stopPlayback();
         int[] trim = currentTrimFrames();
         int width, height;
-        int checked = aspectGroup.getCheckedRadioButtonId();
-        if (checked == 101) { width = 1080; height = 1080; }
-        else if (checked == 102) { width = 1920; height = 1080; }
+        if (aspectId == 101) { width = 1080; height = 1080; }
+        else if (aspectId == 102) { width = 1920; height = 1080; }
         else { width = 1080; height = 1920; }
-        String title = titleInput.getText().toString().trim();
-        short[] audio = pcm;
+        String title = titleText.trim();
+        short[] audio = mixPcm;
         int start = trim[0], end = trim[1];
+        Themes.Theme exportTheme = theme();
 
         exporting = true;
         exportCancelled.set(false);
         exportProgress.setVisibility(View.VISIBLE);
         exportProgress.setProgress(0);
         cancelExportButton.setVisibility(View.VISIBLE);
-        statusLabel.setText("書き出し中…");
+        setStatusText("書き出し中…");
         updateControls();
 
         new Thread(() -> {
-            File tmp = new File(getCacheDir(), "waveform-export.mp4");
+            File tmp = new File(getCacheDir(), "utaite-export." + format.ext);
             try {
                 VideoExporter.export(audio, SAMPLE_RATE, start, end, title,
-                        width, height, tmp,
+                        width, height, tmp, exportTheme, format, bgEffect,
                         fraction -> handler.post(() ->
                                 exportProgress.setProgress(Math.round(fraction * 1000))),
                         exportCancelled);
-                String base = title.isEmpty() ? "waveform_" + timestamp()
+                String base = title.isEmpty() ? "utaite_" + timestamp()
                         : sanitizeFileName(title);
-                Uri saved = saveToMediaStore(tmp, base + ".mp4", "video/mp4",
-                        Environment.DIRECTORY_MOVIES + "/WaveformRecorder", true);
+                Uri saved = saveToMediaStore(tmp, base + "." + format.ext, format.mime,
+                        Environment.DIRECTORY_MOVIES + "/utAIte", true);
                 handler.post(() -> {
                     exporting = false;
                     lastVideoUri = saved;
+                    lastVideoMime = format.mime;
                     exportProgress.setVisibility(View.GONE);
                     cancelExportButton.setVisibility(View.GONE);
-                    statusLabel.setText("書き出し完了！ Movies/WaveformRecorder に保存しました");
+                    setStatusText("書き出し完了！ Movies/utAIte に保存しました");
                     toast("動画を保存しました");
                     updateControls();
                 });
@@ -1010,45 +4868,65 @@ public class MainActivity extends Activity {
         exporting = false;
         exportProgress.setVisibility(View.GONE);
         cancelExportButton.setVisibility(View.GONE);
-        statusLabel.setText(status);
+        setStatusText(status);
         updateControls();
     }
 
     // ------------------------------------------------------------ save/share
 
-    private void saveWav(boolean shareAfter) {
-        if (pcm == null) return;
+    private void saveAudio(boolean shareAfter) {
+        if (mixPcm == null || exporting) return;
+        Formats.AudioFormatInfo format = selectedAudioFormat();
+        if (format == null) {
+            toast("使える音声形式がありません");
+            return;
+        }
         int[] trim = currentTrimFrames();
-        String base = titleInput.getText().toString().trim();
-        if (base.isEmpty()) base = sourceName.isEmpty()
-                ? "waveform_" + timestamp() : sourceName;
-        String fileName = sanitizeFileName(base) + ".wav";
-        short[] audio = pcm;
-        int start = trim[0], end = trim[1];
+        String base = titleText.trim();
+        if (base.isEmpty()) base = "utaite_" + timestamp();
+        String fileName = sanitizeFileName(base) + "." + format.ext;
+        // Trimmed stereo slice for the encoder.
+        short[] slice = new short[(trim[1] - trim[0]) * 2];
+        System.arraycopy(mixPcm, trim[0] * 2, slice, 0, slice.length);
+        exporting = true;
+        exportCancelled.set(false);
+        exportProgress.setVisibility(View.VISIBLE);
+        exportProgress.setProgress(0);
+        cancelExportButton.setVisibility(View.VISIBLE);
+        setStatusText("音声を書き出し中…");
+        updateControls();
         new Thread(() -> {
             try {
-                File tmp = new File(getCacheDir(), "waveform-export.wav");
-                writeWav(tmp, audio, start, end);
-                Uri saved = saveToMediaStore(tmp, fileName, "audio/wav",
-                        Environment.DIRECTORY_MUSIC + "/WaveformRecorder", false);
+                File tmp = new File(getCacheDir(), "utaite-export." + format.ext);
+                AudioExporter.encode(slice, SAMPLE_RATE, format.id, tmp,
+                        fraction -> handler.post(() ->
+                                exportProgress.setProgress(Math.round(fraction * 1000))),
+                        exportCancelled);
+                Uri saved = saveToMediaStore(tmp, fileName, format.mime,
+                        Environment.DIRECTORY_MUSIC + "/utAIte", false);
                 handler.post(() -> {
-                    lastWavUri = saved;
-                    statusLabel.setText("WAVを Music/WaveformRecorder に保存しました");
-                    toast("WAVを保存しました");
+                    exporting = false;
+                    lastAudioUri = saved;
+                    lastAudioMime = format.mime;
+                    exportProgress.setVisibility(View.GONE);
+                    cancelExportButton.setVisibility(View.GONE);
+                    setStatusText(format.label
+                            + "を Music/utAIte に保存しました");
+                    toast("音声を保存しました");
                     updateControls();
-                    if (shareAfter) shareUri(saved, "audio/wav");
+                    if (shareAfter) shareUri(saved, format.mime);
                 });
+            } catch (VideoExporter.CancelledException e) {
+                handler.post(() -> finishExportUi("書き出しをキャンセルしました"));
             } catch (Exception e) {
-                handler.post(() -> toast("WAV保存失敗: " + e.getMessage()));
+                handler.post(() -> {
+                    finishExportUi("音声書き出しに失敗しました");
+                    toast("保存失敗: " + e.getMessage());
+                });
             }
-        }, "wav-saver").start();
+        }, "audio-saver").start();
     }
 
-    /**
-     * Copy a file into MediaStore (Movies/… or Music/…) and return its
-     * content Uri, which can be shared to Instagram etc. On Android 9 and
-     * below, writes to the public directory and registers it instead.
-     */
     private Uri saveToMediaStore(File source, String displayName, String mimeType,
                                  String relativePath, boolean isVideo) throws IOException {
         if (Build.VERSION.SDK_INT >= 29) {
@@ -1076,7 +4954,7 @@ public class MainActivity extends Activity {
         } else {
             File dir = new File(Environment.getExternalStoragePublicDirectory(
                     isVideo ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_MUSIC),
-                    "WaveformRecorder");
+                    "utAIte");
             if (!dir.exists()) dir.mkdirs();
             File dest = new File(dir, displayName);
             try (OutputStream out = new FileOutputStream(dest);
@@ -1109,67 +4987,3379 @@ public class MainActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_SEND);
         intent.setType(mimeType);
         intent.putExtra(Intent.EXTRA_STREAM, uri);
-        String title = titleInput.getText().toString().trim();
+        String title = titleText.trim();
         if (!title.isEmpty()) intent.putExtra(Intent.EXTRA_TEXT, title);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         startActivity(Intent.createChooser(intent, "共有"));
     }
 
-    // ------------------------------------------------------------------ misc
+    // -------------------------------------------------------------- settings
 
-    static void writeWav(File file, short[] pcm, int startFrame, int endFrame)
-            throws IOException {
-        int frames = Math.max(0, endFrame - startFrame);
-        int dataSize = frames * 2;
-        try (BufferedOutputStream out = new BufferedOutputStream(
-                new FileOutputStream(file))) {
-            writeAscii(out, "RIFF");
-            writeIntLE(out, 36 + dataSize);
-            writeAscii(out, "WAVE");
-            writeAscii(out, "fmt ");
-            writeIntLE(out, 16);
-            writeShortLE(out, 1);               // PCM
-            writeShortLE(out, 1);               // mono
-            writeIntLE(out, SAMPLE_RATE);
-            writeIntLE(out, SAMPLE_RATE * 2);   // byte rate
-            writeShortLE(out, 2);               // block align
-            writeShortLE(out, 16);              // bits per sample
-            writeAscii(out, "data");
-            writeIntLE(out, dataSize);
-            byte[] buffer = new byte[8192];
-            int pos = 0;
-            for (int i = startFrame; i < endFrame; i++) {
-                short s = pcm[i];
-                buffer[pos++] = (byte) (s & 0xff);
-                buffer[pos++] = (byte) ((s >> 8) & 0xff);
-                if (pos == buffer.length) {
-                    out.write(buffer);
-                    pos = 0;
-                }
+    /**
+     * Settings section. Every item is wired to real behaviour and
+     * persisted in SharedPreferences: defaults apply to new projects
+     * (and, where noted, immediately), buffer size applies from the
+     * next playback, autosave toggles the autosave itself.
+     */
+    private void buildSettingsSection(LinearLayout root) {
+        Themes.Theme t = theme();
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        // One page (v2.8.0): theme swatches, defaults in two
+        // columns, buffer/aspect/format defaults. No segment row,
+        // no half-empty second page; rows share the height.
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        settingsBasicPage = page;
+        root.addView(page, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        settingsMcpPage = new LinearLayout(this);
+        settingsMcpPage.setOrientation(LinearLayout.VERTICAL);
+        root.addView(settingsMcpPage, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(sectionLabel("テーマ"));
+        for (int i = 0; i < Themes.ALL.length; i += 4) {
+            LinearLayout themeRow = new LinearLayout(this);
+            themeRow.setOrientation(LinearLayout.HORIZONTAL);
+            themeRow.setPadding(0, dp(6), 0, 0);
+            for (int j = i; j < Math.min(i + 4, Themes.ALL.length); j++) {
+                final int idx = j;
+                Themes.Theme th = Themes.ALL[j];
+                boolean selectedTheme = idx == themeIndex;
+                Button chip = new Button(this);
+                chip.setText(selectedTheme ? "✓ " + th.name : th.name);
+                chip.setTextSize(12);
+                chip.setAllCaps(false);
+                chip.setSingleLine(true);
+                chip.setTypeface(selectedTheme
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                chip.setTextColor(buttonTextColors(th.text));
+                chip.setPadding(dp(4), 0, dp(4), dp(14));
+                chip.setBackground(themeChipBg(th, selectedTheme));
+                chip.setContentDescription(th.name
+                        + (selectedTheme ? "（選択中）" : ""));
+                flatButton(chip);
+                chip.setOnClickListener(v -> applyThemeIndex(idx));
+                addPressMotion(chip);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, dp(60), 1f);
+                if (j > i) lp.leftMargin = dp(6);
+                themeRow.addView(chip, lp);
             }
-            if (pos > 0) out.write(buffer, 0, pos);
+            page.addView(themeRow);
+        }
+
+        page.addView(sectionLabel("既定（新規プロジェクト）"));
+        CheckBox[] defaults = {
+                settingsCheck("自動保存", autosaveEnabled, checked -> {
+                    autosaveEnabled = checked;
+                    prefs.edit().putBoolean(PREF_AUTOSAVE, checked).apply();
+                    if (checked && dirty) scheduleAutosave();
+                    updateProjectLabel();
+                }),
+                settingsCheck("カウントイン",
+                        prefs.getBoolean(PREF_COUNTIN_DEFAULT, true), checked -> {
+                            prefs.edit().putBoolean(PREF_COUNTIN_DEFAULT, checked).apply();
+                            countIn = checked;
+                            if (countInBoxRef != null) countInBoxRef.setChecked(checked);
+                        }),
+                settingsCheck("ループ再生",
+                        prefs.getBoolean(PREF_LOOP_DEFAULT, false), checked -> {
+                            prefs.edit().putBoolean(PREF_LOOP_DEFAULT, checked).apply();
+                            loopPlayback = checked;
+                            updateLoopButton();
+                        }),
+                settingsCheck("音量正規化",
+                        prefs.getBoolean(PREF_NORMALIZE_DEFAULT, true), checked -> {
+                            prefs.edit().putBoolean(PREF_NORMALIZE_DEFAULT, checked).apply();
+                            master.normalize = checked;
+                            if (normalizeBoxRef != null) normalizeBoxRef.setChecked(checked);
+                            scheduleRender();
+                        }),
+                settingsCheck("背景エフェクト",
+                        prefs.getBoolean(PREF_BG_EFFECT, false), checked -> {
+                            prefs.edit().putBoolean(PREF_BG_EFFECT, checked).apply();
+                            bgEffect = checked;
+                            if (bgEffectBoxRef != null) bgEffectBoxRef.setChecked(checked);
+                            markDirty();
+                        }),
+        };
+        for (int i = 0; i < defaults.length; i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(defaults[i], new LinearLayout.LayoutParams(
+                    0, dp(50), 1f));
+            if (i + 1 < defaults.length) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, dp(50), 1f);
+                lp.leftMargin = dp(8);
+                row.addView(defaults[i + 1], lp);
+            } else {
+                row.addView(new View(this), new LinearLayout.LayoutParams(
+                        0, dp(50), 1f));
+            }
+            page.addView(row);
+        }
+
+        page.addView(sectionLabel("再生バッファ・動画サイズ既定"));
+        LinearLayout bufferAspectRow = new LinearLayout(this);
+        bufferAspectRow.setOrientation(LinearLayout.HORIZONTAL);
+        bufferAspectRow.setGravity(Gravity.CENTER_VERTICAL);
+        RadioGroup bufferGroup = new RadioGroup(this);
+        bufferGroup.setOrientation(RadioGroup.HORIZONTAL);
+        String[] bufferNames = {"小", "標準", "大"};
+        for (int i = 0; i < bufferNames.length; i++) {
+            bufferGroup.addView(formatRadio(bufferNames[i], 400 + i, true));
+        }
+        bufferGroup.check(400 + bufferSizeIndex);
+        bufferGroup.setOnCheckedChangeListener((g, id) -> {
+            bufferSizeIndex = id - 400;
+            prefs.edit().putInt(PREF_BUFFER, bufferSizeIndex).apply();
+            if (!playing && audioTrack != null) {
+                try { audioTrack.stop(); } catch (Exception ignored) {}
+                audioTrack.release();
+                audioTrack = null;
+            }
+            toast("再生バッファを「" + bufferNames[bufferSizeIndex]
+                    + "」にしました（次回再生から）");
+        });
+        bufferAspectRow.addView(bufferGroup, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
+        RadioGroup aspectDefaultGroup = new RadioGroup(this);
+        aspectDefaultGroup.setOrientation(RadioGroup.HORIZONTAL);
+        aspectDefaultGroup.addView(aspectRadio("9:16", 500));
+        aspectDefaultGroup.addView(aspectRadio("1:1", 501));
+        aspectDefaultGroup.addView(aspectRadio("16:9", 502));
+        int aspectDefault = prefs.getInt(PREF_ASPECT_DEFAULT, 100);
+        aspectDefaultGroup.check(500 + Math.max(0, Math.min(2, aspectDefault - 100)));
+        aspectDefaultGroup.setOnCheckedChangeListener((g, id) ->
+                prefs.edit().putInt(PREF_ASPECT_DEFAULT, 100 + (id - 500)).apply());
+        bufferAspectRow.addView(aspectDefaultGroup, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        page.addView(bufferAspectRow);
+
+        page.addView(sectionLabel("書き出し形式既定"));
+        LinearLayout formatRow = new LinearLayout(this);
+        formatRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button audioDefaultButton = secondaryButton("音声: ✓ "
+                + prefs.getString(PREF_AUDIO_FMT_DEFAULT, "wav").toUpperCase(Locale.US));
+        audioDefaultButton.setTextSize(13);
+        audioDefaultButton.setSingleLine(true);
+        audioDefaultButton.setOnClickListener(v -> {
+            String[] ids = {"wav", "m4a", "flac", "mp3"};
+            String[] labels = {"WAV", "M4A", "FLAC", "MP3"};
+            int checked = java.util.Arrays.asList(ids).indexOf(
+                    prefs.getString(PREF_AUDIO_FMT_DEFAULT, "wav"));
+            new AlertDialog.Builder(this)
+                    .setTitle("音声形式の既定（現在の選択に✓）")
+                    .setSingleChoiceItems(labels, checked, (d, which) -> {
+                        prefs.edit().putString(PREF_AUDIO_FMT_DEFAULT, ids[which]).apply();
+                        audioDefaultButton.setText("音声: ✓ " + labels[which]);
+                        d.dismiss();
+                    })
+                    .show();
+        });
+        formatRow.addView(audioDefaultButton, weightedLp48(0));
+        Button videoDefaultButton = secondaryButton("動画: ✓ "
+                + prefs.getString(PREF_VIDEO_FMT_DEFAULT, "mp4").toUpperCase(Locale.US));
+        videoDefaultButton.setTextSize(13);
+        videoDefaultButton.setSingleLine(true);
+        videoDefaultButton.setOnClickListener(v -> {
+            String[] ids = {"mp4", "webm"};
+            String[] labels = {"MP4", "WebM"};
+            int checked = java.util.Arrays.asList(ids).indexOf(
+                    prefs.getString(PREF_VIDEO_FMT_DEFAULT, "mp4"));
+            new AlertDialog.Builder(this)
+                    .setTitle("動画形式の既定（現在の選択に✓）")
+                    .setSingleChoiceItems(labels, checked, (d, which) -> {
+                        prefs.edit().putString(PREF_VIDEO_FMT_DEFAULT, ids[which]).apply();
+                        videoDefaultButton.setText("動画: ✓ " + labels[which]);
+                        d.dismiss();
+                    })
+                    .show();
+        });
+        formatRow.addView(videoDefaultButton, weightedLp48(dp(8)));
+        page.addView(formatRow);
+        buildMcpSection(settingsMcpPage);
+        showSettingsPage(settingsPageIndex);
+    }
+
+    private interface SettingsToggle { void onToggle(boolean checked); }
+
+    private CheckBox settingsCheck(String label, boolean initial, SettingsToggle toggle) {
+        Themes.Theme t = theme();
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setChecked(initial);
+        styleToggle(box);
+        box.setOnCheckedChangeListener((b, checked) -> toggle.onToggle(checked));
+        return box;
+    }
+
+    // ------------------------------------------------------- project save
+
+    private File projectsRoot() {
+        return new File(getFilesDir(), "projects");
+    }
+
+    private void updateProjectLabel() {
+        if (projectLabel == null) return;
+        if (currentProjectId == null) {
+            projectLabel.setText("未保存");
+        } else {
+            projectLabel.setText(currentProjectName
+                    + (dirty ? " 保存中…" : " ✓"));
         }
     }
 
-    private static void writeAscii(OutputStream out, String text) throws IOException {
-        for (int i = 0; i < text.length(); i++) out.write(text.charAt(i));
+    private void markDirty() {
+        dirty = true;
+        saveGeneration++;
+        updateProjectLabel();
+        if (autosaveEnabled) scheduleAutosave();
     }
 
-    private static void writeIntLE(OutputStream out, int value) throws IOException {
-        out.write(value & 0xff);
-        out.write((value >> 8) & 0xff);
-        out.write((value >> 16) & 0xff);
-        out.write((value >> 24) & 0xff);
+    private final Runnable autosaveRunnable = () -> saveCurrentProjectAsync(false, null);
+
+    private void scheduleAutosave() {
+        handler.removeCallbacks(autosaveRunnable);
+        handler.postDelayed(autosaveRunnable, 900);
     }
 
-    private static void writeShortLE(OutputStream out, int value) throws IOException {
-        out.write(value & 0xff);
-        out.write((value >> 8) & 0xff);
+    private String defaultProjectName() {
+        String title = titleText.trim();
+        if (!title.isEmpty()) return title;
+        return "プロジェクト " + new SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN)
+                .format(new Date());
+    }
+
+    /** Snapshot current UI state into metadata; assigns track file names. */
+    private ProjectStore.ProjectData snapshotData() {
+        ProjectStore.ProjectData d = new ProjectStore.ProjectData();
+        long now = System.currentTimeMillis();
+        if (currentProjectId == null) {
+            currentProjectId = ProjectStore.newId(now);
+            currentProjectCreatedAtMs = now;
+            if (currentProjectName.isEmpty()) currentProjectName = defaultProjectName();
+        }
+        d.id = currentProjectId;
+        d.name = currentProjectName;
+        d.createdAtMs = currentProjectCreatedAtMs > 0 ? currentProjectCreatedAtMs : now;
+        d.updatedAtMs = now;
+        d.title = titleText;
+        d.trimStartPermille = trimStartPermille;
+        d.trimEndPermille = trimEndPermille;
+        d.themeIndex = themeIndex;
+        d.aspectId = aspectId;
+        d.audioFormatId = audioFormatId;
+        d.videoFormatId = videoFormatId;
+        d.countIn = countIn;
+        d.bgEffect = bgEffect;
+        d.loop = loopPlayback;
+        d.normalize = master.normalize;
+        d.fadeInSec = master.fadeInSec;
+        d.fadeOutSec = master.fadeOutSec;
+        d.glue = master.glue;
+        d.limiter = master.limiter;
+        d.loudness = master.loudness;
+        d.targetLufs = master.targetLufs;
+        d.masterEqLowDb = master.eqLowDb;
+        d.masterEqMidDb = master.eqMidDb;
+        d.masterEqHighDb = master.eqHighDb;
+        d.bpm = projectBpm;
+        d.videoStyle = videoStyle;
+        for (int i = 0; i < tracks.size(); i++) {
+            Mixer.Track t = tracks.get(i);
+            if (t.file == null || t.file.isEmpty()) {
+                t.file = "track_" + now + "_" + (i + 1) + ".wav";
+                t.pcmDirty = true;
+            }
+            ProjectStore.TrackData td = new ProjectStore.TrackData();
+            td.file = t.file;
+            td.name = t.name;
+            td.frames = t.pcm == null ? 0 : t.pcm.length;
+            td.gainDb = t.gainDb;
+            td.pan = t.pan;
+            td.offsetMs = t.offsetMs;
+            td.eqLowDb = t.eqLowDb;
+            td.eqMidDb = t.eqMidDb;
+            td.eqHighDb = t.eqHighDb;
+            td.comp = t.comp;
+            td.reverb = t.reverb;
+            td.role = t.role;
+            td.deess = t.deess;
+            td.saturation = t.saturation;
+            td.doubler = t.doubler;
+            td.delay = t.delay;
+            td.mute = t.mute;
+            td.solo = t.solo;
+            td.automation = Automation.encode(t.automation);
+            td.compRegions = Takes.encodeRegions(t.compRegions);
+            for (int j = 0; j < t.takes.size(); j++) {
+                Takes.Take take = t.takes.get(j);
+                if (take.file == null || take.file.isEmpty()) {
+                    take.file = "take_" + now + "_" + (i + 1) + "_"
+                            + (j + 1) + ".wav";
+                    take.pcmDirty = true;
+                }
+                td.takeFiles.add(take.file);
+                td.takeNames.add(take.name);
+            }
+            d.tracks.add(td);
+        }
+        return d;
+    }
+
+    private interface SaveCallback { void onSaved(boolean ok); }
+
+    /**
+     * Save current project in background: dirty track WAVs, then metadata,
+     * then orphan WAV cleanup. No-op when there is nothing worth saving
+     * (no tracks and never saved) unless {@code force}.
+     */
+    private void saveCurrentProjectAsync(boolean force, SaveCallback callback) {
+        if (loadingProject) {
+            if (callback != null) callback.onSaved(false);
+            return;
+        }
+        if (!force && tracks.isEmpty() && currentProjectId == null) {
+            dirty = false;
+            updateProjectLabel();
+            if (callback != null) callback.onSaved(true);
+            return;
+        }
+        final ProjectStore.ProjectData data = snapshotData();
+        final List<Mixer.Track> trackRefs = new ArrayList<>(tracks);
+        final int gen = saveGeneration;
+        final File dir = ProjectStore.projectDir(projectsRoot(), data.id);
+        new Thread(() -> {
+            boolean ok = true;
+            String error = null;
+            synchronized (saveLock) {
+                try {
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        throw new IOException("保存先を作れませんでした");
+                    }
+                    java.util.Set<String> referenced = new java.util.HashSet<>();
+                    for (int i = 0; i < trackRefs.size(); i++) {
+                        Mixer.Track t = trackRefs.get(i);
+                        referenced.add(t.file);
+                        File wav = new File(dir, t.file);
+                        if (t.pcmDirty || !wav.isFile()) {
+                            ProjectStore.writeWavMono(wav,
+                                    t.pcm == null ? new short[0] : t.pcm, SAMPLE_RATE);
+                            t.pcmDirty = false;
+                        }
+                        for (Takes.Take take : t.takes) {
+                            if (take.file == null) continue;
+                            referenced.add(take.file);
+                            File takeWav = new File(dir, take.file);
+                            if (take.pcmDirty || !takeWav.isFile()) {
+                                ProjectStore.writeWavMono(takeWav,
+                                        take.pcm == null
+                                                ? new short[0] : take.pcm,
+                                        SAMPLE_RATE);
+                                take.pcmDirty = false;
+                            }
+                        }
+                    }
+                    ProjectStore.writeMeta(dir, data);
+                    File[] files = dir.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            if (f.getName().endsWith(".wav")
+                                    && !referenced.contains(f.getName())) {
+                                //noinspection ResultOfMethodCallIgnored
+                                f.delete();
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    ok = false;
+                    error = e.getMessage();
+                }
+            }
+            final boolean saved = ok;
+            final String err = error;
+            handler.post(() -> {
+                if (saved) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(PREF_LAST_PROJECT, data.id).apply();
+                    if (gen == saveGeneration) dirty = false;
+                    updateProjectLabel();
+                    rebuildLibrary();
+                } else {
+                    setStatusText("保存に失敗しました");
+                    toast("保存失敗: " + err);
+                }
+                if (callback != null) callback.onSaved(saved);
+            });
+        }, "project-saver").start();
+    }
+
+    private void onSaveButton() {
+        if (currentProjectId == null) {
+            showNameDialog("プロジェクト名", defaultProjectName(), name -> {
+                currentProjectName = name;
+                dirty = true;
+                saveGeneration++;
+                saveCurrentProjectAsync(true, ok -> {
+                    if (ok) toast("保存しました");
+                });
+            });
+        } else {
+            saveCurrentProjectAsync(true, ok -> {
+                if (ok) toast("保存しました");
+            });
+        }
+    }
+
+    private void onSaveAsButton() {
+        showNameDialog("別名で保存", defaultProjectName() + " のコピー", name -> {
+            // New project identity; track WAVs are rewritten into the new dir.
+            // The previous project keeps its last autosaved state.
+            currentProjectId = null;
+            currentProjectCreatedAtMs = 0;
+            currentProjectName = name;
+            for (Mixer.Track t : tracks) {
+                t.file = null;
+                t.pcmDirty = true;
+                for (Takes.Take take : t.takes) {
+                    take.file = null;
+                    take.pcmDirty = true;
+                }
+            }
+            dirty = true;
+            saveGeneration++;
+            updateProjectLabel();
+            saveCurrentProjectAsync(true, ok -> {
+                if (ok) toast("「" + name + "」として保存しました");
+            });
+        });
+    }
+
+    private void onDuplicateCurrent() {
+        if (currentProjectId == null) {
+            toast("先に保存してください");
+            return;
+        }
+        final String srcId = currentProjectId;
+        final String copyName = currentProjectName + " のコピー";
+        saveCurrentProjectAsync(true, ok -> {
+            if (!ok) return;
+            new Thread(() -> {
+                ProjectStore.ProjectData copy;
+                synchronized (saveLock) {
+                    copy = ProjectStore.duplicateProject(projectsRoot(), srcId,
+                            ProjectStore.newId(System.currentTimeMillis()),
+                            copyName, System.currentTimeMillis());
+                }
+                handler.post(() -> {
+                    if (copy != null) {
+                        toast("複製しました");
+                        rebuildLibrary();
+                    } else {
+                        toast("複製に失敗しました");
+                    }
+                });
+            }, "project-duplicate").start();
+        });
+    }
+
+    private void onNewProject() {
+        if (recording || exporting) return;
+        if (dirty && (!tracks.isEmpty() || currentProjectId != null)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("新規プロジェクト")
+                    .setMessage("現在の変更がまだ保存されていません。")
+                    .setPositiveButton("保存して新規", (d, w) ->
+                            saveCurrentProjectAsync(true, ok -> {
+                                if (ok) clearToNewProject();
+                            }))
+                    .setNegativeButton("破棄して新規", (d, w) -> clearToNewProject())
+                    .setNeutralButton("キャンセル", null)
+                    .show();
+        } else {
+            clearToNewProject();
+        }
+    }
+
+    private void clearToNewProject() {
+        stopPlayback();
+        loadingProject = true;
+        tracks.clear();
+        selectedTrack = -1;
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        master.normalize = prefs.getBoolean(PREF_NORMALIZE_DEFAULT, true);
+        loopPlayback = prefs.getBoolean(PREF_LOOP_DEFAULT, false);
+        countIn = prefs.getBoolean(PREF_COUNTIN_DEFAULT, true);
+        bgEffect = prefs.getBoolean(PREF_BG_EFFECT, false);
+        aspectId = prefs.getInt(PREF_ASPECT_DEFAULT, 100);
+        audioFormatId = prefs.getString(PREF_AUDIO_FMT_DEFAULT, "wav");
+        videoFormatId = prefs.getString(PREF_VIDEO_FMT_DEFAULT, "mp4");
+        master.fadeInSec = 0;
+        master.fadeOutSec = 0;
+        master.glue = 0;
+        master.limiter = true;
+        master.loudness = false;
+        master.targetLufs = -8.5;
+        master.eqLowDb = 0;
+        master.eqMidDb = 0;
+        master.eqHighDb = 0;
+        projectBpm = 120;
+        recordMode = 0;
+        videoStyle = "waveform";
+        editAnalyses.clear();
+        editOriginals.clear();
+        editProcessed.clear();
+        cleanupOriginals.clear();
+        cleanupProcessed.clear();
+        nrOriginals.clear();
+        nrProcessed.clear();
+        undoTrack = null;
+        titleText = "";
+        trimStartPermille = 0;
+        trimEndPermille = 1000;
+        currentProjectId = null;
+        currentProjectName = "";
+        currentProjectCreatedAtMs = 0;
+        dirty = false;
+        lastVideoUri = null;
+        lastAudioUri = null;
+        playPosFrames = 0;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(PREF_LAST_PROJECT).apply();
+        setContentView(buildUi());
+        scheduleRender();
+        loadingProject = false;
+        updateControls();
+        setStatusText("新しいプロジェクトです。録音ボタンを押して歌い始めよう");
+    }
+
+    private interface NameCallback { void onName(String name); }
+
+    private void showNameDialog(String title, String initial, NameCallback callback) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(initial);
+        input.setSelection(initial.length());
+        input.setPadding(dp(20), dp(16), dp(20), dp(16));
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(input)
+                .setPositiveButton("決定", (d, w) -> {
+                    String name = input.getText().toString().trim();
+                    if (name.isEmpty()) name = initial;
+                    callback.onName(name);
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------- library
+
+    private void rebuildLibrary() {
+        if (libraryLayout == null) return;
+        Themes.Theme t = theme();
+        List<ProjectStore.ProjectInfo> all =
+                ProjectStore.listProjects(projectsRoot(), librarySortByName);
+        long total = 0;
+        for (ProjectStore.ProjectInfo info : all) total += info.sizeBytes;
+        if (libraryHeader != null) {
+            libraryHeader.setText("プロジェクト  " + all.size() + "件・"
+                    + ProjectStore.formatBytes(total));
+        }
+        if (autosaveStateLabel != null) {
+            autosaveStateLabel.setText(autosaveEnabled
+                    ? "自動保存は有効（変更は自動で保存されます）"
+                    : "自動保存は無効（今すぐ保存で保存してください）");
+        }
+        List<ProjectStore.ProjectInfo> shown =
+                ProjectStore.filterProjects(all, libraryQuery);
+        libraryLayout.removeAllViews();
+        if (shown.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText(all.isEmpty() ? "保存済みプロジェクトなし"
+                    : "検索に一致するプロジェクトなし");
+            empty.setTextSize(13);
+            empty.setTextColor(t.muted);
+            libraryLayout.addView(empty);
+            return;
+        }
+        SimpleDateFormat dateFmt = new SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN);
+        for (ProjectStore.ProjectInfo info : shown) {
+            final String id = info.data.id;
+            boolean isCurrent = id.equals(currentProjectId);
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(cardBg(isCurrent));
+            card.setPadding(dp(14), dp(10), dp(14), dp(10));
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.bottomMargin = dp(8);
+
+            TextView name = new TextView(this);
+            name.setText(info.data.name + (isCurrent ? "（開いています）" : ""));
+            name.setTextSize(15);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
+            name.setTextColor(t.text);
+            card.addView(name);
+
+            TextView sub = new TextView(this);
+            double sec = info.data.durationFrames(SAMPLE_RATE) / (double) SAMPLE_RATE;
+            sub.setText(dateFmt.format(new Date(info.data.updatedAtMs))
+                    + " ・ トラック" + info.data.tracks.size() + "本"
+                    + " ・ " + WaveMath.formatTime(sec)
+                    + " ・ " + ProjectStore.formatBytes(info.sizeBytes));
+            sub.setTextSize(12);
+            sub.setSingleLine(true);
+            sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            sub.setTextColor(t.muted);
+            sub.setPadding(0, dp(2), 0, 0);
+            card.addView(sub);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(8), 0, 0);
+            Button open = smallButton("開く");
+            open.setEnabled(!isCurrent && !recording && !exporting);
+            open.setOnClickListener(v -> onOpenProject(id));
+            row.addView(open, weightedLp48(0));
+            Button rename = smallButton("名前変更");
+            rename.setOnClickListener(v -> showNameDialog("名前変更", info.data.name, newName ->
+                    new Thread(() -> {
+                        boolean ok;
+                        synchronized (saveLock) {
+                            ok = ProjectStore.renameProject(projectsRoot(), id,
+                                    newName, System.currentTimeMillis());
+                        }
+                        handler.post(() -> {
+                            if (ok) {
+                                if (id.equals(currentProjectId)) {
+                                    currentProjectName = newName;
+                                    updateProjectLabel();
+                                }
+                                rebuildLibrary();
+                            } else {
+                                toast("名前変更に失敗しました");
+                            }
+                        });
+                    }, "project-rename").start()));
+            row.addView(rename, weightedLp48(dp(8)));
+            Button duplicate = smallButton("複製");
+            duplicate.setOnClickListener(v -> new Thread(() -> {
+                ProjectStore.ProjectData copy;
+                synchronized (saveLock) {
+                    copy = ProjectStore.duplicateProject(projectsRoot(), id,
+                            ProjectStore.newId(System.currentTimeMillis()),
+                            info.data.name + " のコピー", System.currentTimeMillis());
+                }
+                handler.post(() -> {
+                    toast(copy != null ? "複製しました" : "複製に失敗しました");
+                    rebuildLibrary();
+                });
+            }, "project-duplicate").start());
+            row.addView(duplicate, weightedLp48(dp(8)));
+            Button delete = smallButton("削除");
+            delete.setOnClickListener(v -> onDeleteProject(info));
+            row.addView(delete, weightedLp48(dp(8)));
+            card.addView(row);
+            libraryLayout.addView(card, cardLp);
+        }
+    }
+
+    private void onDeleteProject(ProjectStore.ProjectInfo info) {
+        new AlertDialog.Builder(this)
+                .setTitle("プロジェクトを削除")
+                .setMessage("「" + info.data.name + "」を削除しますか？"
+                        + "録音ファイルも消えます。元に戻せません。")
+                .setPositiveButton("削除", (d, w) -> new Thread(() -> {
+                    boolean ok;
+                    synchronized (saveLock) {
+                        ok = ProjectStore.deleteProject(info.dir);
+                    }
+                    handler.post(() -> {
+                        if (info.data.id.equals(currentProjectId)) {
+                            clearToNewProject();
+                        }
+                        toast(ok ? "削除しました" : "削除に失敗しました");
+                        rebuildLibrary();
+                    });
+                }, "project-delete").start())
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void onOpenProject(String id) {
+        if (recording || exporting || id.equals(currentProjectId)) return;
+        if (dirty && (!tracks.isEmpty() || currentProjectId != null)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("プロジェクトを開く")
+                    .setMessage("現在の変更がまだ保存されていません。")
+                    .setPositiveButton("保存して開く", (d, w) ->
+                            saveCurrentProjectAsync(true, ok -> {
+                                if (ok) loadProject(id);
+                            }))
+                    .setNegativeButton("破棄して開く", (d, w) -> loadProject(id))
+                    .setNeutralButton("キャンセル", null)
+                    .show();
+        } else {
+            loadProject(id);
+        }
+    }
+
+    /** Load a project from disk (background) and apply it to the UI. */
+    private void loadProject(String id) {
+        setStatusText("プロジェクトを開いています…");
+        new Thread(() -> {
+            File dir = ProjectStore.projectDir(projectsRoot(), id);
+            ProjectStore.ProjectData data = ProjectStore.readMeta(dir);
+            List<Mixer.Track> loaded = new ArrayList<>();
+            int skipped = 0;
+            for (ProjectStore.TrackData td : data.tracks) {
+                short[] pcm = ProjectStore.readWavMono(new File(dir, td.file));
+                if (pcm == null) {
+                    skipped++;
+                    continue;
+                }
+                Mixer.Track track = new Mixer.Track(
+                        td.name.isEmpty() ? "トラック" + (loaded.size() + 1) : td.name, pcm);
+                track.gainDb = td.gainDb;
+                track.pan = td.pan;
+                track.offsetMs = td.offsetMs;
+                track.eqLowDb = td.eqLowDb;
+                track.eqMidDb = td.eqMidDb;
+                track.eqHighDb = td.eqHighDb;
+                track.comp = td.comp;
+                track.reverb = td.reverb;
+                track.role = td.role == null || td.role.isEmpty()
+                        ? TrackRole.VOCAL : td.role;
+                track.deess = td.deess;
+                track.saturation = td.saturation;
+                track.doubler = td.doubler;
+                track.delay = td.delay;
+                track.mute = td.mute;
+                track.solo = td.solo;
+                track.automation = Automation.decode(td.automation);
+                track.compRegions.addAll(Takes.decodeRegions(td.compRegions));
+                for (int j = 0; j < td.takeFiles.size(); j++) {
+                    short[] takePcm = ProjectStore.readWavMono(
+                            new File(dir, td.takeFiles.get(j)));
+                    if (takePcm == null) continue;
+                    Takes.Take take = new Takes.Take(
+                            j < td.takeNames.size()
+                                    && !td.takeNames.get(j).isEmpty()
+                                    ? td.takeNames.get(j)
+                                    : "テイク" + (j + 1),
+                            takePcm);
+                    take.file = td.takeFiles.get(j);
+                    take.pcmDirty = false;
+                    track.takes.add(take);
+                }
+                track.file = td.file;
+                track.pcmDirty = false;
+                loaded.add(track);
+            }
+            final int skippedCount = skipped;
+            handler.post(() -> applyLoadedProject(data, loaded, skippedCount));
+        }, "project-loader").start();
+    }
+
+    private void applyLoadedProject(ProjectStore.ProjectData data,
+                                    List<Mixer.Track> loaded, int skipped) {
+        stopPlayback();
+        loadingProject = true;
+        tracks.clear();
+        tracks.addAll(loaded);
+        selectedTrack = tracks.isEmpty() ? -1 : 0;
+        master.normalize = data.normalize;
+        master.fadeInSec = data.fadeInSec;
+        master.fadeOutSec = data.fadeOutSec;
+        master.glue = data.glue;
+        master.limiter = data.limiter;
+        master.loudness = data.loudness;
+        master.targetLufs = data.targetLufs;
+        master.eqLowDb = data.masterEqLowDb;
+        master.eqMidDb = data.masterEqMidDb;
+        master.eqHighDb = data.masterEqHighDb;
+        projectBpm = data.bpm;
+        videoStyle = data.videoStyle == null || data.videoStyle.isEmpty()
+                ? "waveform" : data.videoStyle;
+        editAnalyses.clear();
+        editOriginals.clear();
+        editProcessed.clear();
+        undoTrack = null;
+        titleText = data.title;
+        trimStartPermille = data.trimStartPermille;
+        trimEndPermille = data.trimEndPermille;
+        themeIndex = Math.max(0, Math.min(data.themeIndex, Themes.ALL.length - 1));
+        aspectId = data.aspectId;
+        audioFormatId = data.audioFormatId;
+        videoFormatId = data.videoFormatId;
+        countIn = data.countIn;
+        bgEffect = data.bgEffect;
+        loopPlayback = data.loop;
+        currentProjectId = data.id;
+        currentProjectName = data.name;
+        currentProjectCreatedAtMs = data.createdAtMs;
+        dirty = false;
+        lastVideoUri = null;
+        lastAudioUri = null;
+        playPosFrames = 0;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_LAST_PROJECT, data.id)
+                .putInt(PREF_THEME, themeIndex)
+                .putBoolean(PREF_BG_EFFECT, bgEffect)
+                .apply();
+        setContentView(buildUi());
+        scheduleRender();
+        loadingProject = false;
+        updateControls();
+        updateProjectLabel();
+        setStatusText("「" + data.name + "」を開きました"
+                + (skipped > 0 ? "（読めないトラック" + skipped + "本をスキップ）" : ""));
+    }
+
+    // ------------------------------------------- launch restore / migration
+
+    private void restoreOnLaunch() {
+        new Thread(() -> {
+            migrateLegacyRecordings();
+            String lastId = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString(PREF_LAST_PROJECT, null);
+            if (lastId != null
+                    && ProjectStore.projectDir(projectsRoot(), lastId).isDirectory()) {
+                handler.post(() -> loadProject(lastId));
+                return;
+            }
+            List<ProjectStore.ProjectInfo> all =
+                    ProjectStore.listProjects(projectsRoot(), false);
+            if (!all.isEmpty()) {
+                String newest = all.get(0).data.id;
+                handler.post(() -> loadProject(newest));
+            } else {
+                handler.post(this::rebuildLibrary);
+            }
+        }, "project-restore").start();
+    }
+
+    /**
+     * One-time migration: v1/v2 kept raw recordings in recordings/*.wav
+     * with no list. Turn each into a one-track project so nothing is
+     * lost. Runs once (flag in prefs), even if the user later deletes
+     * the migrated projects.
+     */
+    private void migrateLegacyRecordings() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_LEGACY_MIGRATED, false)) return;
+        File legacyDir = new File(getFilesDir(), "recordings");
+        File[] files = legacyDir.listFiles((dir, name) -> name.endsWith(".wav"));
+        if (files != null) {
+            java.util.Arrays.sort(files,
+                    (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            int index = 0;
+            for (File wav : files) {
+                try {
+                    long mtime = wav.lastModified() > 0
+                            ? wav.lastModified() : System.currentTimeMillis();
+                    String id = ProjectStore.newId(mtime) + "_legacy" + (index++);
+                    File dir = ProjectStore.projectDir(projectsRoot(), id);
+                    if (dir.exists()) continue;
+                    if (!dir.mkdirs()) continue;
+                    ProjectStore.copyFile(wav, new File(dir, "track_1.wav"));
+                    short[] pcm = ProjectStore.readWavMono(wav);
+                    ProjectStore.ProjectData data = new ProjectStore.ProjectData();
+                    data.id = id;
+                    data.name = "以前の録音 " + new SimpleDateFormat(
+                            "yyyy/MM/dd HH:mm", Locale.JAPAN).format(new Date(mtime));
+                    data.createdAtMs = mtime;
+                    data.updatedAtMs = mtime;
+                    data.title = data.name;
+                    ProjectStore.TrackData td = new ProjectStore.TrackData();
+                    td.file = "track_1.wav";
+                    td.name = "録音1";
+                    td.frames = pcm == null ? Math.max(0, (wav.length() - 44) / 2)
+                            : pcm.length;
+                    data.tracks.add(td);
+                    ProjectStore.writeMeta(dir, data);
+                } catch (Exception ignored) {
+                    // One bad legacy file must not block the rest or startup.
+                }
+            }
+        }
+        prefs.edit().putBoolean(PREF_LEGACY_MIGRATED, true).apply();
+    }
+
+    // ------------------------------------------------- v2.10 feature set
+    // Ported from HanautAI (timing, comping, automation, cleanup,
+    // harmony voices, mastering, MIDI) and integrated with the
+    // existing strip/auto-mix/noise-reduction instead of duplicating.
+
+    private String recordModeLabel() {
+        return recordMode == 1 ? "パンチイン"
+                : recordMode == 2 ? "ループ録音" : "通常録音";
+    }
+
+    private void cycleRecordMode() {
+        recordMode = (recordMode + 1) % 3;
+        if (recordModeKeyRef != null) {
+            recordModeKeyRef.setText(recordModeLabel());
+        }
+        setStatusText(recordMode == 0
+                ? "通常録音（新しいレーン）"
+                : recordMode == 1
+                        ? "パンチイン（選択レーンの再生位置から上書き）"
+                        : "ループ録音（トリミング範囲を繰り返してテイクを貯める）");
+    }
+
+    /** Editor page 3: automation points, cleanup, takes/comping. */
+    private void buildAutomationTakePage(Mixer.Track track) {
+        Themes.Theme t = theme();
+        editorPageContainer.addView(sectionLabel(
+                "自動化（再生位置に点を追加・" + track.automation.totalPoints()
+                        + "点）"));
+        LinearLayout paramRow = new LinearLayout(this);
+        paramRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] paramLabels = {"音量", "パン", "リバーブ送り", "ディレイ送り"};
+        Automation.Param[] params = Automation.Param.values();
+        for (int i = 0; i < params.length; i++) {
+            final Automation.Param param = params[i];
+            Button key = secondaryButton(paramLabels[i]);
+            key.setTextSize(12);
+            key.setSingleLine(true);
+            boolean active = automationParam == param;
+            key.setBackground(chipBg(active));
+            key.setTextColor(buttonTextColors(active ? t.onInk : t.keyText));
+            if (active) {
+                key.setPaintFlags(key.getPaintFlags()
+                        | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+            }
+            key.setOnClickListener(v -> {
+                automationParam = param;
+                rebuildTrackEditor();
+            });
+            paramRow.addView(key, weightedLp48(i == 0 ? 0 : dp(6)));
+        }
+        editorPageContainer.addView(paramRow);
+        // Value slider scaled to the parameter range (0..1000 steps).
+        double current = Automation.trackValue(track, automationParam,
+                playPosFrames / (double) SAMPLE_RATE);
+        int initial = (int) Math.round((current - automationParam.min)
+                / (automationParam.max - automationParam.min) * 1000);
+        final double[] valueBox = {current};
+        addEditorSlider(sliderRow(automationParam.label + "の値", 0, 1000,
+                initial,
+                v -> formatAutomationValue(automationParam,
+                        automationParam.min + v / 1000.0
+                                * (automationParam.max - automationParam.min)),
+                v -> valueBox[0] = automationParam.min + v / 1000.0
+                        * (automationParam.max - automationParam.min)));
+        LinearLayout autoRow = new LinearLayout(this);
+        autoRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button addPoint = primaryButton("再生位置に点を追加");
+        addPoint.setTextSize(13);
+        addPoint.setSingleLine(true);
+        addPoint.setOnClickListener(v -> {
+            double timeSec = playPosFrames / (double) SAMPLE_RATE;
+            Automation.upsert(track.automation, automationParam,
+                    timeSec, valueBox[0]);
+            scheduleRender();
+            rebuildTrackEditor();
+            toast(automationParam.label + "の点を"
+                    + WaveMath.formatTime(timeSec) + "に追加しました");
+        });
+        autoRow.addView(addPoint, weightedLp48(0));
+        Button clearPoints = secondaryButton("点を全消去");
+        clearPoints.setTextSize(13);
+        clearPoints.setSingleLine(true);
+        clearPoints.setOnClickListener(v -> {
+            track.automation.clear();
+            scheduleRender();
+            rebuildTrackEditor();
+            toast("自動化の点を消しました");
+        });
+        autoRow.addView(clearPoints, weightedLp48(dp(8)));
+        editorPageContainer.addView(autoRow);
+
+        Cleanup.Settings cleanup = cleanupSettings.get(track);
+        if (cleanup == null) {
+            cleanup = new Cleanup.Settings();
+            cleanupSettings.put(track, cleanup);
+        }
+        final Cleanup.Settings cs = cleanup;
+        boolean cleanupApplied = cleanupProcessed.containsKey(track)
+                && track.pcm == cleanupProcessed.get(track);
+        editorPageContainer.addView(sectionLabel(cleanupApplied
+                ? "クリーンアップ（処理後を再生中）"
+                : "クリーンアップ（ゲート・ブレス・歯擦音）"));
+        addEditorSlider(sliderRow("ゲート", 0, 100,
+                cs.gateThresholdDb <= -79 ? 0
+                        : (int) Math.round((cs.gateThresholdDb + 79) / 49 * 100),
+                v -> v == 0 ? "切" : Math.round(-79 + v / 100.0 * 49) + "dB",
+                v -> cs.gateThresholdDb = v == 0 ? -79 : -79 + v / 100.0 * 49));
+        addEditorSlider(sliderRow("ブレス低減", 0, 100,
+                (int) Math.round(cs.breathReduction * 100),
+                v -> v + "%", v -> cs.breathReduction = v / 100.0));
+        addEditorSlider(sliderRow("歯擦音", 0, 100,
+                (int) Math.round(cs.sibilanceReduction * 100),
+                v -> v + "%", v -> cs.sibilanceReduction = v / 100.0));
+        LinearLayout cleanupRow = new LinearLayout(this);
+        cleanupRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button applyCleanup = primaryButton("クリーンアップ適用");
+        applyCleanup.setTextSize(13);
+        applyCleanup.setSingleLine(true);
+        applyCleanup.setOnClickListener(v -> applyCleanup(track, cs));
+        cleanupRow.addView(applyCleanup, weightedLp48(0));
+        if (cleanupProcessed.containsKey(track)) {
+            Button undoCleanup = secondaryButton("取り消し");
+            undoCleanup.setTextSize(13);
+            undoCleanup.setOnClickListener(v -> {
+                track.pcm = cleanupOriginals.get(track);
+                track.pcmDirty = true;
+                cleanupOriginals.remove(track);
+                cleanupProcessed.remove(track);
+                rebuildTrackUi();
+                scheduleRender();
+                toast("クリーンアップを取り消しました");
+            });
+            cleanupRow.addView(undoCleanup, weightedLp48(dp(8)));
+        }
+        editorPageContainer.addView(cleanupRow);
+
+        editorPageContainer.addView(sectionLabel(
+                "テイク（" + track.takes.size() + "件・コンプ区間"
+                        + track.compRegions.size() + "件）"));
+        LinearLayout takeRow = new LinearLayout(this);
+        takeRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button saveTake = secondaryButton("現在をテイク保存");
+        saveTake.setTextSize(12);
+        saveTake.setSingleLine(true);
+        saveTake.setOnClickListener(v -> {
+            track.takes.add(new Takes.Take(
+                    "テイク" + (track.takes.size() + 1), track.pcm.clone()));
+            markDirty();
+            rebuildTrackEditor();
+            toast("テイクを保存しました（" + track.takes.size() + "件）");
+        });
+        takeRow.addView(saveTake, weightedLp48(0));
+        Button chooseTake = secondaryButton("区間にテイク割当");
+        chooseTake.setTextSize(12);
+        chooseTake.setSingleLine(true);
+        chooseTake.setOnClickListener(v -> showCompAssignDialog(track));
+        takeRow.addView(chooseTake, weightedLp48(dp(6)));
+        Button applyComp = secondaryButton("コンプ適用");
+        applyComp.setTextSize(12);
+        applyComp.setSingleLine(true);
+        applyComp.setOnClickListener(v -> applyComp(track));
+        takeRow.addView(applyComp, weightedLp48(dp(6)));
+        editorPageContainer.addView(takeRow);
+    }
+
+    private String formatAutomationValue(Automation.Param param, double value) {
+        switch (param) {
+            case VOLUME_DB:
+                return String.format(Locale.US, "%+.1fdB", value);
+            case PAN:
+                return value == 0 ? "中央"
+                        : String.format(Locale.US, "%+.2f", value);
+            default:
+                return Math.round(value * 100) + "%";
+        }
+    }
+
+    /** Cleanup chain; integrates with (does not replace) noise reduction. */
+    private void applyCleanup(Mixer.Track track, Cleanup.Settings settings) {
+        if (track.pcm == null || track.pcm.length == 0) return;
+        if (settings.isTransparent()) {
+            toast("ゲート・ブレス・歯擦音のどれかを上げてください");
+            return;
+        }
+        short[] source = cleanupOriginals.getOrDefault(track, track.pcm);
+        Cleanup.Settings copy = new Cleanup.Settings();
+        copy.gateThresholdDb = settings.gateThresholdDb;
+        copy.breathReduction = settings.breathReduction;
+        copy.sibilanceReduction = settings.sibilanceReduction;
+        copy.silenceGate = settings.silenceGate;
+        setStatusText("クリーンアップ中…");
+        new Thread(() -> {
+            PitchEdit.Analysis analysis = editAnalyses.get(track);
+            boolean[] voiced = Cleanup.voicedFlags(
+                    analysis, source.length, SAMPLE_RATE);
+            Cleanup.Result result = Cleanup.apply(
+                    source, SAMPLE_RATE, copy, voiced);
+            handler.post(() -> {
+                cleanupOriginals.put(track, source);
+                cleanupProcessed.put(track, result.pcm);
+                track.pcm = result.pcm;
+                track.pcmDirty = true;
+                rebuildTrackUi();
+                scheduleRender();
+                String msg = "クリーンアップ適用（ブレス"
+                        + result.report.breathSegments + "区間・歯擦音"
+                        + result.report.sibilanceSegments + "区間）";
+                setStatusText(msg);
+                toast(msg);
+            });
+        }, "cleanup").start();
+    }
+
+    private void showCompAssignDialog(Mixer.Track track) {
+        if (track.takes.isEmpty()) {
+            toast("先にテイクを保存するか、ループ録音してください");
+            return;
+        }
+        String[] items = new String[track.takes.size()];
+        for (int i = 0; i < items.length; i++) {
+            items[i] = track.takes.get(i).name + "（"
+                    + WaveMath.formatTime(track.takes.get(i).pcm.length
+                            / (double) SAMPLE_RATE) + "）";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("トリミング範囲に割り当てるテイク")
+                .setItems(items, (d, which) -> {
+                    int[] trim = currentTrimFrames();
+                    double start = trim[0] / (double) SAMPLE_RATE
+                            - track.offsetMs / 1000.0;
+                    double end = trim[1] / (double) SAMPLE_RATE
+                            - track.offsetMs / 1000.0;
+                    track.compRegions.removeIf(r ->
+                            Math.abs(r.startSec - Math.max(0, start)) < 0.01);
+                    track.compRegions.add(new Takes.Region(
+                            Math.max(0, start), Math.max(start + 0.1, end), which));
+                    markDirty();
+                    rebuildTrackEditor();
+                    toast(items[which] + "を区間に割り当てました");
+                })
+                .show();
+    }
+
+    private void applyComp(Mixer.Track track) {
+        if (track.takes.isEmpty() || track.compRegions.isEmpty()) {
+            toast("テイクと区間の割り当てが必要です");
+            return;
+        }
+        short[] comped = Takes.renderComp(track.pcm, track.takes,
+                track.compRegions, SAMPLE_RATE, 0.01);
+        track.takes.add(new Takes.Take(
+                "コンプ前" + (track.takes.size() + 1), track.pcm.clone()));
+        track.pcm = comped;
+        track.pcmDirty = true;
+        rebuildTrackUi();
+        scheduleRender();
+        toast("コンプを適用しました（元の音はテイクに保持）");
+    }
+
+    // ---------------------------------------------------------- harmony
+
+    private void showHarmonyDialog() {
+        String[] items = {"+3度", "-3度", "+5度", "-5度", "上下一括",
+                "4声", "オクターブ上下", "コーラス×2", "コーラス×4",
+                "コード指定で上下一括…"};
+        new AlertDialog.Builder(this)
+                .setTitle("ハモリ生成")
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: addHarmonyVoices(Harmony.preset("upper3"), null, "+3度"); break;
+                        case 1: addHarmonyVoices(Harmony.preset("lower3"), null, "-3度"); break;
+                        case 2: addHarmonyVoices(Harmony.preset("upper5"), null, "+5度"); break;
+                        case 3: addHarmonyVoices(Harmony.preset("lower5"), null, "-5度"); break;
+                        case 4: addHarmonyVoices(Harmony.preset("sandwich"), null, "上下"); break;
+                        case 5: addHarmonyVoices(Harmony.preset("full"), null, "4声"); break;
+                        case 6: addHarmonyVoices(Harmony.preset("octave"), null, "オクターブ"); break;
+                        case 7: addHarmonyVoices(Harmony.chorusVoices(2), null, "コーラス"); break;
+                        case 8: addHarmonyVoices(Harmony.chorusVoices(4), null, "コーラス"); break;
+                        default: showChordDialog(); break;
+                    }
+                })
+                .show();
+    }
+
+    private void showChordDialog() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("例: Am / F#m7 / G7");
+        input.setPadding(dp(20), dp(16), dp(20), dp(16));
+        new AlertDialog.Builder(this)
+                .setTitle("コード指定（コードトーンに吸着）")
+                .setView(input)
+                .setPositiveButton("生成", (d, w) -> {
+                    Harmony.Chord chord = Harmony.parseChord(
+                            input.getText().toString());
+                    if (chord == null) {
+                        toast("コードを読み取れませんでした（例: Am）");
+                        return;
+                    }
+                    addHarmonyVoices(Harmony.preset("sandwich"), chord,
+                            chord.name + "上下");
+                })
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    /**
+     * Generate harmony voices. When the voices do not fit in the
+     * remaining lanes (max 4 tracks), they are summed into one lane
+     * so 4-voice/chorus still works on a full studio.
+     */
+    private void addHarmonyVoices(List<Harmony.Voice> voices,
+                                  Harmony.Chord chord, String label) {
+        Mixer.Track track = editTrack();
+        if (track == null || voices.isEmpty()) return;
+        if (tracks.size() >= MAX_TRACKS) {
+            toast("トラックは最大" + MAX_TRACKS + "本です");
+            return;
+        }
+        if (!TrackRole.isVocalLike(track.role)) {
+            toast("伴奏レーンからはハモリを作りません");
+            return;
+        }
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null) {
+            analyzeForEdit(track);
+            toast("解析が終わったらもう一度押してください");
+            return;
+        }
+        short[] source = editOriginals.getOrDefault(track, track.pcm);
+        updateEditInfo("ハモリ生成中…");
+        new Thread(() -> {
+            List<short[]> rendered = new ArrayList<>();
+            for (Harmony.Voice voice : voices) {
+                List<PitchEdit.Blob> blobs = Harmony.voiceBlobs(
+                        analysis, voice, editKeyRoot, editScale, chord);
+                rendered.add(PitchEdit.synthesize(
+                        source, analysis, blobs, 1.0, 25));
+            }
+            handler.post(() -> {
+                if (tracks.size() >= MAX_TRACKS) return;
+                int free = MAX_TRACKS - tracks.size();
+                if (voices.size() <= free) {
+                    for (int i = 0; i < voices.size(); i++) {
+                        Harmony.Voice voice = voices.get(i);
+                        Mixer.Track harmony = new Mixer.Track(
+                                track.name + " ハモリ" + voice.label,
+                                rendered.get(i));
+                        harmony.role = TrackRole.HARMONY;
+                        harmony.gainDb = voice.volumeDb + 4;
+                        harmony.pan = voice.pan;
+                        harmony.reverb = 0.3;
+                        harmony.offsetMs = track.offsetMs + voice.delayMs;
+                        tracks.add(harmony);
+                    }
+                } else {
+                    int len = 0;
+                    for (short[] pcm : rendered) len = Math.max(len, pcm.length);
+                    float[] sum = new float[len];
+                    for (int i = 0; i < voices.size(); i++) {
+                        double g = Mixer.dbToGain(voices.get(i).volumeDb + 4);
+                        short[] pcm = rendered.get(i);
+                        int delay = voices.get(i).delayMs * SAMPLE_RATE / 1000;
+                        for (int n = 0; n < pcm.length && n + delay < len; n++) {
+                            sum[n + delay] += pcm[n] / 32768f * (float) g;
+                        }
+                    }
+                    Mixer.Track harmony = new Mixer.Track(
+                            track.name + " ハモリ" + label,
+                            Mixer.toPcm16(interleaveMono(sum)));
+                    harmony.role = TrackRole.HARMONY;
+                    harmony.reverb = 0.3;
+                    harmony.offsetMs = track.offsetMs;
+                    tracks.add(harmony);
+                }
+                lastVideoUri = null;
+                lastAudioUri = null;
+                rebuildTrackUi();
+                scheduleRender();
+                updateEditInfo("ハモリ追加済");
+                toast("ハモリ" + label + "を追加しました");
+            });
+        }, "harmony").start();
+    }
+
+    private float[] interleaveMono(float[] mono) {
+        float[] out = new float[mono.length * 2];
+        for (int i = 0; i < mono.length; i++) {
+            out[i * 2] = mono[i];
+            out[i * 2 + 1] = mono[i];
+        }
+        return out;
+    }
+
+    // ---------------------------------------------- timing / guide align
+
+    private void nudgeBlobTiming(double shiftDeltaSec, double stretchFactor) {
+        if (selectedBlob == null) {
+            toast("先に音符を選んでください");
+            return;
+        }
+        pushEditUndo();
+        selectedBlob.timingShiftSec = Math.max(-0.5, Math.min(0.5,
+                selectedBlob.timingShiftSec + shiftDeltaSec));
+        selectedBlob.timingStretch = Math.max(0.5, Math.min(2,
+                selectedBlob.timingStretch * stretchFactor));
+        updateEditInfo(String.format(Locale.US, "ずれ%+.0fms ×%.2f",
+                selectedBlob.timingShiftSec * 1000,
+                selectedBlob.timingStretch));
+        applyPitchEdit(false);
+    }
+
+    private void resetBlobTiming() {
+        Mixer.Track track = editTrack();
+        PitchEdit.Analysis analysis =
+                track == null ? null : editAnalyses.get(track);
+        if (analysis == null) return;
+        pushEditUndo();
+        for (PitchEdit.Blob b : analysis.blobs) {
+            b.timingShiftSec = 0;
+            b.timingStretch = 1;
+        }
+        applyPitchEdit(false);
+        toast("タイミング編集を取り消しました");
+    }
+
+    /** Align the edit track's notes to a guide lane's note onsets. */
+    private void alignToGuide() {
+        Mixer.Track track = editTrack();
+        if (track == null) return;
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null) {
+            analyzeForEdit(track);
+            toast("解析が終わったらもう一度押してください");
+            return;
+        }
+        Mixer.Track guide = null;
+        for (Mixer.Track candidate : tracks) {
+            if (candidate == track) continue;
+            if (!TrackRole.isVocalLike(candidate.role)) {
+                guide = candidate;
+                break;
+            }
+            if (guide == null) guide = candidate;
+        }
+        if (guide == null) {
+            toast("ガイドになるレーンがありません");
+            return;
+        }
+        final Mixer.Track guideTrack = guide;
+        updateEditInfo("ガイド解析中…");
+        new Thread(() -> {
+            PitchEdit.Analysis guideAnalysis = PitchEdit.analyze(
+                    guideTrack.pcm, SAMPLE_RATE, editKeyRoot, editScale);
+            double offsetDelta = (guideTrack.offsetMs - track.offsetMs)
+                    / 1000.0;
+            List<PitchEdit.Blob> guideBlobs = new ArrayList<>();
+            for (PitchEdit.Blob b : guideAnalysis.blobs) {
+                PitchEdit.Blob shifted = b.copy();
+                shifted.startTime += offsetDelta;
+                shifted.endTime += offsetDelta;
+                guideBlobs.add(shifted);
+            }
+            Timing.AlignResult result = Timing.alignToGuide(
+                    analysis.blobs, guideBlobs, 0.85, 0.25, true);
+            handler.post(() -> {
+                if (result.matched == 0) {
+                    updateEditInfo("整列なし");
+                    toast("ガイドと合う音符がありませんでした");
+                    return;
+                }
+                pushEditUndo();
+                analysis.blobs = result.blobs;
+                selectedBlob = analysis.blobs.isEmpty()
+                        ? null : analysis.blobs.get(0);
+                showEditAnalysis(track, analysis);
+                applyPitchEdit(false);
+                String msg = "ガイド整列 " + result.matched + "音符・平均"
+                        + Math.round(result.meanShiftMs) + "ms";
+                updateEditInfo(msg);
+                toast(msg);
+            });
+        }, "guide-align").start();
+    }
+
+    // ------------------------------------------------------- mastering
+
+    private void showMasteringDialog() {
+        if (tracks.isEmpty()) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        String[] items = {"歌ってみた投稿 (-8.5 LUFS)", "配信 (-14 LUFS)",
+                "ナチュラル (-16 LUFS)", "リファレンス曲に合わせる…"};
+        new AlertDialog.Builder(this)
+                .setTitle("AIマスタリング")
+                .setItems(items, (d, which) -> {
+                    if (which < 3) {
+                        applyMasteringProfile(Mastering.PROFILE_IDS[which]);
+                    } else {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("audio/*");
+                        startActivityForResult(intent, REQ_REFERENCE_IMPORT);
+                    }
+                })
+                .show();
+    }
+
+    private float[] currentMixFloat() {
+        Mixer.Master snapshot = new Mixer.Master();
+        snapshot.normalize = false;
+        snapshot.fadeInSec = master.fadeInSec;
+        snapshot.fadeOutSec = master.fadeOutSec;
+        snapshot.glue = master.glue;
+        snapshot.limiter = master.limiter;
+        return Mixer.render(new ArrayList<>(tracks), SAMPLE_RATE, snapshot);
+    }
+
+    private void applyMasteringProfile(String profileId) {
+        setStatusText("マスタリング解析中…");
+        new Thread(() -> {
+            float[] mix = currentMixFloat();
+            Mastering.Plan plan = Mastering.planProfile(
+                    mix, SAMPLE_RATE, master, profileId, 0.7);
+            handler.post(() -> {
+                Mastering.applyPlan(master, plan);
+                rebuildMasterPanel();
+                scheduleRender();
+                setStatusText(plan.summary);
+                toast(plan.summary);
+            });
+        }, "mastering").start();
+    }
+
+    private void applyReferenceMastering(short[] referenceMono) {
+        setStatusText("リファレンス解析中…");
+        new Thread(() -> {
+            float[] mix = currentMixFloat();
+            float[] ref = new float[referenceMono.length * 2];
+            for (int i = 0; i < referenceMono.length; i++) {
+                ref[i * 2] = referenceMono[i] / 32768f;
+                ref[i * 2 + 1] = ref[i * 2];
+            }
+            Mastering.Plan plan = Mastering.planReference(
+                    mix, ref, SAMPLE_RATE, master, 0.7);
+            handler.post(() -> {
+                Mastering.applyPlan(master, plan);
+                rebuildMasterPanel();
+                scheduleRender();
+                setStatusText(plan.summary);
+                toast(plan.summary);
+            });
+        }, "mastering-ref").start();
+    }
+
+    private void rebuildMasterPanel() {
+        LinearLayout fresh = buildMasterPanel(theme());
+        if (editPanelLayout.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) editPanelLayout.getParent();
+            int index = parent.indexOfChild(editPanelLayout);
+            parent.removeView(editPanelLayout);
+            editPanelLayout = fresh;
+            parent.addView(fresh, index);
+        } else {
+            editPanelLayout = fresh;
+        }
+    }
+
+    // ------------------------------------------- stems / normalised / MIDI
+
+    /** Stem export: every audible track as its own file, one zip. */
+    private void exportStems() {
+        if (tracks.isEmpty() || exporting) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        Formats.AudioFormatInfo format = selectedAudioFormat();
+        if (format == null) {
+            toast("使える音声形式がありません");
+            return;
+        }
+        exporting = true;
+        setStatusText("ステム書き出し中…");
+        updateControls();
+        new Thread(() -> {
+            try {
+                File zipFile = new File(getCacheDir(), "utaite-stems.zip");
+                try (java.util.zip.ZipOutputStream zip =
+                             new java.util.zip.ZipOutputStream(
+                                     new BufferedOutputStream(
+                                             new FileOutputStream(zipFile)))) {
+                    for (int i = 0; i < tracks.size(); i++) {
+                        Mixer.Track track = tracks.get(i);
+                        List<Mixer.Track> solo = new ArrayList<>();
+                        Mixer.Track copy = copyTrackForStem(track);
+                        solo.add(copy);
+                        Mixer.Master stemMaster = new Mixer.Master();
+                        stemMaster.normalize = false;
+                        stemMaster.loudness = master.loudness;
+                        stemMaster.targetLufs = master.targetLufs;
+                        stemMaster.limiter = master.limiter;
+                        stemMaster.glue = master.glue;
+                        float[] rendered = Mixer.render(
+                                solo, SAMPLE_RATE, stemMaster);
+                        short[] pcm = Mixer.toPcm16(rendered);
+                        File tmp = new File(getCacheDir(),
+                                "stem-" + i + "." + format.ext);
+                        AudioExporter.encode(pcm, SAMPLE_RATE, format.id, tmp,
+                                null, exportCancelled);
+                        String entryName = String.format(Locale.US, "%02d_%s.%s",
+                                i + 1, sanitizeFileName(track.name), format.ext);
+                        zip.putNextEntry(new java.util.zip.ZipEntry(entryName));
+                        try (FileInputStream in = new FileInputStream(tmp)) {
+                            byte[] buf = new byte[64 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) zip.write(buf, 0, n);
+                        }
+                        zip.closeEntry();
+                    }
+                }
+                String base = titleText.trim().isEmpty()
+                        ? "utaite_" + timestamp()
+                        : sanitizeFileName(titleText.trim());
+                Uri saved = saveFileToDownloads(zipFile,
+                        base + "_stems.zip", "application/zip");
+                handler.post(() -> {
+                    exporting = false;
+                    setStatusText("ステムを保存しました（" + tracks.size()
+                            + "本・zip）");
+                    toast("ステム一括書き出し完了");
+                    updateControls();
+                    shareUri(saved, "application/zip");
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    exporting = false;
+                    setStatusText("ステム書き出しに失敗しました");
+                    toast("ステム書き出し失敗: " + e.getMessage());
+                    updateControls();
+                });
+            }
+        }, "stem-export").start();
+    }
+
+    private Mixer.Track copyTrackForStem(Mixer.Track t) {
+        Mixer.Track copy = new Mixer.Track(t.name, t.pcm);
+        copy.gainDb = t.gainDb;
+        copy.pan = t.pan;
+        copy.eqLowDb = t.eqLowDb;
+        copy.eqMidDb = t.eqMidDb;
+        copy.eqHighDb = t.eqHighDb;
+        copy.comp = t.comp;
+        copy.reverb = t.reverb;
+        copy.role = t.role;
+        copy.deess = t.deess;
+        copy.saturation = t.saturation;
+        copy.doubler = t.doubler;
+        copy.delay = t.delay;
+        copy.offsetMs = t.offsetMs;
+        copy.mute = false;
+        copy.solo = false;
+        copy.automation = t.automation == null
+                ? new Automation.Lanes() : t.automation.copy();
+        return copy;
+    }
+
+    /** Normalised export: loudness to the master target, -1 dBTP. */
+    private void exportNormalizedAudio() {
+        if (tracks.isEmpty() || exporting) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        Formats.AudioFormatInfo format = selectedAudioFormat();
+        if (format == null) {
+            toast("使える音声形式がありません");
+            return;
+        }
+        exporting = true;
+        setStatusText("正規化書き出し中…");
+        updateControls();
+        new Thread(() -> {
+            try {
+                float[] mix = currentMixFloat();
+                double gainDb = Mixer.normalizeExport(
+                        mix, SAMPLE_RATE, master.targetLufs, -1.0);
+                double lufs = Mixer.measureLufs(mix, SAMPLE_RATE);
+                double tp = Mixer.measureTruePeakDb(mix);
+                int[] trim = currentTrimFrames();
+                int frames = Math.min(mix.length / 2, trim[1]) - trim[0];
+                short[] pcm = new short[Math.max(0, frames) * 2];
+                for (int i = 0; i < frames; i++) {
+                    int src = (trim[0] + i) * 2;
+                    pcm[i * 2] = (short) Math.round(
+                            Math.max(-1, Math.min(1, mix[src])) * 32767);
+                    pcm[i * 2 + 1] = (short) Math.round(
+                            Math.max(-1, Math.min(1, mix[src + 1])) * 32767);
+                }
+                File tmp = new File(getCacheDir(),
+                        "utaite-normalized." + format.ext);
+                AudioExporter.encode(pcm, SAMPLE_RATE, format.id, tmp,
+                        null, exportCancelled);
+                String base = titleText.trim().isEmpty()
+                        ? "utaite_" + timestamp()
+                        : sanitizeFileName(titleText.trim());
+                Uri saved = saveToMediaStore(tmp, base + "." + format.ext,
+                        format.mime,
+                        Environment.DIRECTORY_MUSIC + "/utAIte", false);
+                handler.post(() -> {
+                    exporting = false;
+                    lastAudioUri = saved;
+                    lastAudioMime = format.mime;
+                    String msg = String.format(Locale.US,
+                            "正規化書き出し完了 %.1f LUFS / %.1f dBTP（%+.1fdB）",
+                            lufs, tp, gainDb);
+                    setStatusText(msg);
+                    toast(msg);
+                    updateControls();
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    exporting = false;
+                    setStatusText("正規化書き出しに失敗しました");
+                    toast("書き出し失敗: " + e.getMessage());
+                    updateControls();
+                });
+            }
+        }, "normalized-export").start();
+    }
+
+    /** Audio-to-MIDI for the selected (or edit) track. */
+    private void exportMidi() {
+        Mixer.Track track = editTrack();
+        if (track == null) {
+            toast("先にトラックを選んでください");
+            return;
+        }
+        PitchEdit.Analysis analysis = editAnalyses.get(track);
+        if (analysis == null) {
+            setStatusText("MIDI用に解析中…");
+            new Thread(() -> {
+                PitchEdit.Analysis a = PitchEdit.analyze(
+                        track.pcm, SAMPLE_RATE, editKeyRoot, editScale);
+                handler.post(() -> {
+                    editAnalyses.put(track, a);
+                    writeMidiFile(track, a);
+                });
+            }, "midi-analyze").start();
+            return;
+        }
+        writeMidiFile(track, analysis);
+    }
+
+    private void writeMidiFile(Mixer.Track track, PitchEdit.Analysis analysis) {
+        List<MidiExport.Note> notes = MidiExport.blobsToNotes(
+                analysis.blobs, track.offsetMs / 1000.0);
+        if (notes.isEmpty()) {
+            toast("音符が検出できませんでした");
+            return;
+        }
+        byte[] smf = MidiExport.encode(notes, projectBpm, track.name);
+        new Thread(() -> {
+            try {
+                File tmp = new File(getCacheDir(), "utaite-midi.mid");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(smf);
+                }
+                String base = titleText.trim().isEmpty()
+                        ? sanitizeFileName(track.name)
+                        : sanitizeFileName(titleText.trim());
+                Uri saved = saveFileToDownloads(
+                        tmp, base + ".mid", "audio/midi");
+                handler.post(() -> {
+                    setStatusText("MIDIを保存しました（" + notes.size() + "音符）");
+                    toast("MIDI書き出し完了（" + notes.size() + "音符）");
+                    shareUri(saved, "audio/midi");
+                });
+            } catch (Exception e) {
+                handler.post(() -> toast("MIDI書き出し失敗: " + e.getMessage()));
+            }
+        }, "midi-export").start();
+    }
+
+    /** Save a file to Downloads (API 29+) or Music/utAIte (older). */
+    private Uri saveFileToDownloads(File source, String displayName,
+                                    String mimeType) throws IOException {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/utAIte");
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.getContentUri(
+                            MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+            if (uri == null) throw new IOException("保存先を作れませんでした");
+            try (OutputStream out = getContentResolver().openOutputStream(uri);
+                 FileInputStream in = new FileInputStream(source)) {
+                if (out == null) throw new IOException("保存先を開けませんでした");
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+            }
+            values.clear();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(uri, values, null, null);
+            return uri;
+        }
+        return saveToMediaStore(source, displayName, mimeType,
+                Environment.DIRECTORY_MUSIC + "/utAIte", false);
+    }
+
+    // --------------------------------------------------------- handoff
+
+    private Handoff.Project buildHandoffProject() {
+        Handoff.Project project = new Handoff.Project();
+        project.title = titleText.trim().isEmpty()
+                ? currentProjectName : titleText.trim();
+        project.exportedAt = new SimpleDateFormat(
+                "yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).format(new Date());
+        project.sampleRate = SAMPLE_RATE;
+        project.bpm = projectBpm;
+        project.targetLufs = master.loudness ? master.targetLufs : null;
+        project.limiter = master.limiter;
+        project.glue = master.glue;
+        project.fadeInSec = master.fadeInSec;
+        project.fadeOutSec = master.fadeOutSec;
+        project.normalize = master.normalize;
+        project.masterEqLowDb = master.eqLowDb;
+        project.masterEqMidDb = master.eqMidDb;
+        project.masterEqHighDb = master.eqHighDb;
+        project.videoStyle = videoStyle;
+        project.aspect = aspectId == 101 ? "1:1"
+                : aspectId == 102 ? "16:9" : "9:16";
+        for (int i = 0; i < tracks.size(); i++) {
+            Mixer.Track t = tracks.get(i);
+            Handoff.TrackData td = new Handoff.TrackData();
+            td.id = "t" + (i + 1);
+            td.name = t.name;
+            td.role = t.role;
+            td.file = "tracks/" + td.id + ".wav";
+            td.offsetMs = t.offsetMs;
+            td.gainDb = t.gainDb;
+            td.pan = t.pan;
+            td.mute = t.mute;
+            td.solo = t.solo;
+            td.eqLowDb = t.eqLowDb;
+            td.eqMidDb = t.eqMidDb;
+            td.eqHighDb = t.eqHighDb;
+            td.comp = t.comp;
+            td.deess = t.deess;
+            td.saturation = t.saturation;
+            td.doubler = t.doubler;
+            td.reverb = t.reverb;
+            td.delay = t.delay;
+            td.automation = t.automation == null
+                    ? new Automation.Lanes() : t.automation.copy();
+            td.takeCount = t.takes.size();
+            td.compRegions.addAll(t.compRegions);
+            PitchEdit.Analysis analysis = editAnalyses.get(t);
+            if (analysis != null) {
+                td.pitchApplied = editProcessed.containsKey(t)
+                        && t.pcm == editProcessed.get(t);
+                td.keyRoot = editKeyRoot;
+                td.scale = editScale == MusicTheory.Scale.MINOR
+                        ? "minor" : "major";
+                td.correction = editCorrection;
+                for (PitchEdit.Blob b : analysis.blobs) {
+                    Handoff.BlobData bd = new Handoff.BlobData();
+                    bd.startSec = b.startTime;
+                    bd.endSec = b.endTime;
+                    bd.rawMidi = b.rawMidi;
+                    bd.targetMidi = b.targetPitch();
+                    bd.timingShiftSec = b.timingShiftSec;
+                    bd.timingStretch = b.timingStretch;
+                    bd.muted = b.muted;
+                    td.blobs.add(bd);
+                }
+            }
+            td.pcm = t.pcm;
+            project.tracks.add(td);
+        }
+        return project;
+    }
+
+    private void exportHandoff() {
+        if (tracks.isEmpty()) {
+            toast("先に録音か取り込みをしてください");
+            return;
+        }
+        setStatusText("受け渡し形式で書き出し中…");
+        new Thread(() -> {
+            try {
+                File tmp = new File(getCacheDir(), "utaite-handoff.zip");
+                try (OutputStream out = new BufferedOutputStream(
+                        new FileOutputStream(tmp))) {
+                    Handoff.write(buildHandoffProject(), out);
+                }
+                String base = titleText.trim().isEmpty()
+                        ? "utaite_" + timestamp()
+                        : sanitizeFileName(titleText.trim());
+                Uri saved = saveFileToDownloads(
+                        tmp, base + "_handoff.zip", "application/zip");
+                handler.post(() -> {
+                    setStatusText("受け渡しファイルを保存しました");
+                    toast("受け渡し書き出し完了");
+                    shareUri(saved, "application/zip");
+                });
+            } catch (Exception e) {
+                handler.post(() -> {
+                    setStatusText("受け渡し書き出しに失敗しました");
+                    toast("書き出し失敗: " + e.getMessage());
+                });
+            }
+        }, "handoff-export").start();
+    }
+
+    private void importHandoff() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_HANDOFF_IMPORT);
+    }
+
+    private void applyHandoffProject(Handoff.Project project) {
+        stopPlayback();
+        loadingProject = true;
+        tracks.clear();
+        editAnalyses.clear();
+        editOriginals.clear();
+        editProcessed.clear();
+        cleanupOriginals.clear();
+        cleanupProcessed.clear();
+        nrOriginals.clear();
+        nrProcessed.clear();
+        int skipped = 0;
+        for (Handoff.TrackData td : project.tracks) {
+            if (tracks.size() >= MAX_TRACKS) {
+                skipped++;
+                continue;
+            }
+            Mixer.Track track = new Mixer.Track(
+                    td.name.isEmpty() ? "トラック" + (tracks.size() + 1)
+                            : td.name,
+                    td.pcm == null ? new short[0] : td.pcm);
+            track.gainDb = td.gainDb;
+            track.pan = td.pan;
+            track.offsetMs = td.offsetMs;
+            track.eqLowDb = td.eqLowDb;
+            track.eqMidDb = td.eqMidDb;
+            track.eqHighDb = td.eqHighDb;
+            track.comp = td.comp;
+            track.reverb = td.reverb;
+            track.role = td.role;
+            track.deess = td.deess;
+            track.saturation = td.saturation;
+            track.doubler = td.doubler;
+            track.delay = td.delay;
+            track.mute = td.mute;
+            track.solo = td.solo;
+            track.automation = td.automation == null
+                    ? new Automation.Lanes() : td.automation.copy();
+            track.compRegions.addAll(td.compRegions);
+            track.pcmDirty = true;
+            tracks.add(track);
+            if (!td.blobs.isEmpty()) {
+                PitchEdit.Analysis analysis = new PitchEdit.Analysis();
+                analysis.sampleRate = SAMPLE_RATE;
+                analysis.duration = track.pcm.length / (double) SAMPLE_RATE;
+                for (Handoff.BlobData bd : td.blobs) {
+                    PitchEdit.Blob blob = new PitchEdit.Blob();
+                    blob.startTime = bd.startSec;
+                    blob.endTime = bd.endSec;
+                    blob.rawMidi = bd.rawMidi;
+                    blob.targetMidi = (int) Math.round(bd.targetMidi);
+                    blob.centsOffset = (bd.targetMidi - blob.targetMidi) * 100;
+                    blob.timingShiftSec = bd.timingShiftSec;
+                    blob.timingStretch = bd.timingStretch;
+                    blob.muted = bd.muted;
+                    analysis.blobs.add(blob);
+                }
+                editAnalyses.put(track, analysis);
+                editKeyRoot = td.keyRoot;
+                editScale = "minor".equals(td.scale)
+                        ? MusicTheory.Scale.MINOR : MusicTheory.Scale.MAJOR;
+                if (td.correction > 0) editCorrection = td.correction;
+            }
+        }
+        selectedTrack = tracks.isEmpty() ? -1 : 0;
+        titleText = project.title;
+        projectBpm = project.bpm;
+        master.normalize = project.normalize;
+        master.fadeInSec = project.fadeInSec;
+        master.fadeOutSec = project.fadeOutSec;
+        master.glue = project.glue;
+        master.limiter = project.limiter;
+        master.loudness = project.targetLufs != null;
+        if (project.targetLufs != null) master.targetLufs = project.targetLufs;
+        master.eqLowDb = project.masterEqLowDb;
+        master.eqMidDb = project.masterEqMidDb;
+        master.eqHighDb = project.masterEqHighDb;
+        videoStyle = "tracks".equals(project.videoStyle)
+                ? "tracks" : "waveform";
+        aspectId = "1:1".equals(project.aspect) ? 101
+                : "16:9".equals(project.aspect) ? 102 : 100;
+        currentProjectId = null;
+        currentProjectCreatedAtMs = 0;
+        currentProjectName = project.title.isEmpty()
+                ? defaultProjectName() : project.title;
+        trimStartPermille = 0;
+        trimEndPermille = 1000;
+        playPosFrames = 0;
+        lastVideoUri = null;
+        lastAudioUri = null;
+        setContentView(buildUi());
+        loadingProject = false;
+        dirty = true;
+        scheduleRender();
+        updateControls();
+        updateProjectLabel();
+        String source = "hanautai".equals(project.sourceApp)
+                ? "HanautAI" : project.sourceApp;
+        setStatusText("受け渡しプロジェクト「" + project.title + "」を開きました"
+                + (source.isEmpty() ? "" : "（" + source + "から）")
+                + (skipped > 0
+                        ? "（上限のため" + skipped + "本を読み込めませんでした）"
+                        : ""));
+        toast("受け渡し読み込み完了（トラック" + tracks.size() + "本）");
+    }
+
+    // ------------------------------------------------------------ MCP
+    // Remote control for AI agents (Claude Code / Cursor / ...).
+    // The server itself is McpServer (pure Java, Streamable HTTP +
+    // JSON-RPC); McpService keeps it alive in the foreground. This
+    // activity owns the project state, so it is the tool handler.
+    // Recording start and destructive operations are not exposed.
+
+    private static final int REQ_NOTIFICATIONS = 5;
+
+    private int settingsPageIndex = 0; // 0 basic / 1 MCP
+    private Button settingsSegBasic;
+    private Button settingsSegMcp;
+    private LinearLayout settingsBasicPage;
+    private LinearLayout settingsMcpPage;
+    private CheckBox mcpRemoteToggleRef;
+    private TextView mcpRemoteStatusLabel;
+    private TextView mcpRemoteUrlLabel;
+    private CheckBox mcpToggleRef;
+    private TextView mcpStatusLabel;
+    private TextView mcpDetailLabel;
+    private TextView mcpUrlLabel;
+    private TextView mcpPairLabel;
+    private TextView mcpLastLabel;
+    private boolean mcpUiGuard = false;
+    private final Runnable mcpRefreshTicker = this::refreshMcpLabels;
+
+    private final McpServer.ToolHandler mcpHandler =
+            new McpServer.ToolHandler() {
+                @Override public List<McpServer.Tool> tools() {
+                    return McpTools.definitions();
+                }
+                @Override public Object callTool(
+                        String name, java.util.Map<String, Object> args)
+                        throws Exception {
+                    return mcpCallTool(name, args);
+                }
+            };
+
+    private SharedPreferences mcpPrefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private String mcpToken() {
+        String token = mcpPrefs().getString(PREF_MCP_TOKEN, "");
+        if (token == null || token.isEmpty()) {
+            token = McpServer.newToken();
+            mcpPrefs().edit().putString(PREF_MCP_TOKEN, token).apply();
+        }
+        return token;
+    }
+
+    private String mcpRemoteId() {
+        String id = mcpPrefs().getString(PREF_MCP_REMOTE_ID, "");
+        return McpRelayClient.isValidConnectionId(id) ? id : "";
+    }
+
+    private String mcpRemoteToken() {
+        String token = mcpPrefs().getString(PREF_MCP_REMOTE_TOKEN, "");
+        return McpRelayClient.isValidRemoteToken(token) ? token : "";
+    }
+
+    /**
+     * Issue the remote connection id + token on first enable (no
+     * account, nothing for the user to type). Returns false only
+     * if the stored pair could not be made valid.
+     */
+    private boolean ensureRemoteIdentity() {
+        if (!mcpRemoteId().isEmpty() && !mcpRemoteToken().isEmpty()) {
+            return true;
+        }
+        mcpPrefs().edit()
+                .putString(PREF_MCP_REMOTE_ID,
+                        McpRelayClient.newConnectionId())
+                .putString(PREF_MCP_REMOTE_TOKEN,
+                        McpRelayClient.newRemoteToken())
+                .apply();
+        return !mcpRemoteId().isEmpty() && !mcpRemoteToken().isEmpty();
+    }
+
+    private boolean mcpRemoteEnabled() {
+        return mcpPrefs().getBoolean(PREF_MCP_REMOTE_ENABLED, false);
+    }
+
+    private boolean mcpLanEnabled() {
+        return mcpPrefs().getBoolean(PREF_MCP_ENABLED, false);
+    }
+
+    private void initMcp() {
+        McpService.handler = mcpHandler;
+        McpService.urlSupplier = this::mcpUrlList;
+        McpService.stateListener = () -> handler.post(this::refreshMcpLabels);
+        boolean lan = mcpLanEnabled();
+        boolean remote = mcpRemoteEnabled();
+        if (lan) {
+            // Bind in-process first so a foreground-service refusal
+            // can never leave the toggle on with nothing listening.
+            String error = McpService.startServerInProcess(mcpHandler,
+                    mcpToken(), mcpVersionName());
+            if (error != null) {
+                mcpPrefs().edit().putBoolean(PREF_MCP_ENABLED, false)
+                        .apply();
+                lan = false;
+            }
+        }
+        if (remote) {
+            // Auto-reconnect on launch. The dispatch instance is
+            // ensured even when the LAN listener is off.
+            if (ensureRemoteIdentity()) {
+                McpService.startRelay(mcpHandler, mcpVersionName(),
+                        mcpRemoteId(), mcpRemoteToken());
+            } else {
+                mcpPrefs().edit()
+                        .putBoolean(PREF_MCP_REMOTE_ENABLED, false)
+                        .apply();
+                remote = false;
+            }
+        }
+        if (lan || remote) {
+            tryStartMcpForeground();
+        }
+    }
+
+    private String mcpVersionName() {
+        try {
+            return getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "2.12.0";
+        }
+    }
+
+    /**
+     * Best-effort foreground service for background keep-alive. The
+     * socket is already listening in-process before this is called,
+     * so a refusal here (background-start rules, OEM restrictions)
+     * only downgrades to "while the app is open", with the reason
+     * shown on the settings screen.
+     */
+    private void tryStartMcpForeground() {
+        Intent intent = new Intent(this, McpService.class);
+        intent.setAction(McpService.ACTION_START);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception e) {
+            McpService.foregroundActive = false;
+            McpService.notice = "常駐不可（"
+                    + McpService.describeError(e)
+                    + "）。アプリ表示中のみ有効です";
+        }
+    }
+
+    /** Notification permission is only for the ongoing
+     *  notification; both transports run without it. */
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(
+                        "android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{
+                    "android.permission.POST_NOTIFICATIONS"},
+                    REQ_NOTIFICATIONS);
+        }
+    }
+
+    /**
+     * After a toggle change: keep the foreground service while
+     * either transport is on (refreshing its notification text),
+     * stop it when both are off.
+     */
+    private void syncMcpForeground() {
+        if (mcpLanEnabled() || mcpRemoteEnabled()) {
+            tryStartMcpForeground();
+        } else {
+            McpService.foregroundActive = false;
+            stopService(new Intent(this, McpService.class));
+        }
+    }
+
+    /** LAN listener toggle (secondary route, same network only). */
+    private void setMcpEnabled(boolean enabled) {
+        if (enabled) {
+            // Synchronous bind first: enabling either works right
+            // now or reports the exact reason. Never flip the toggle
+            // back silently.
+            String error = McpService.startServerInProcess(mcpHandler,
+                    mcpToken(), mcpVersionName());
+            if (error != null) {
+                mcpPrefs().edit().putBoolean(PREF_MCP_ENABLED, false)
+                        .apply();
+                toast("LAN接続を開始できません: " + error);
+                refreshMcpLabels();
+                return;
+            }
+            mcpPrefs().edit().putBoolean(PREF_MCP_ENABLED, true).apply();
+            toast("LAN接続を開始しました（ポート "
+                    + McpService.portsText() + "）");
+            requestNotificationPermissionIfNeeded();
+            syncMcpForeground();
+        } else {
+            mcpPrefs().edit().putBoolean(PREF_MCP_ENABLED, false).apply();
+            // Stop synchronously in-process. The old path sent an
+            // async ACTION_STOP intent whose handler flipped the
+            // enabled flag and killed the socket whenever it
+            // arrived, which could undo a later re-enable. Only
+            // the listener stops: the dispatch instance stays for
+            // remote connection.
+            McpService.stopListening();
+            McpService.lastError = "";
+            if (!mcpRemoteEnabled()) {
+                McpService.notice = "";
+            }
+            syncMcpForeground();
+            toast("LAN接続を停止しました");
+        }
+        refreshMcpLabels();
+        // The foreground service reports back asynchronously.
+        handler.postDelayed(this::refreshMcpLabels, 800);
+    }
+
+    /**
+     * Remote connection toggle (primary route): first enable
+     * issues the connection id + token automatically; the user
+     * then only copies the connection prompt and pastes it into
+     * ChatGPT / Claude. No account anywhere.
+     */
+    private void setRemoteEnabled(boolean enabled) {
+        if (enabled) {
+            if (!ensureRemoteIdentity()) {
+                toast("接続URLを発行できませんでした");
+                refreshMcpLabels();
+                return;
+            }
+            mcpPrefs().edit()
+                    .putBoolean(PREF_MCP_REMOTE_ENABLED, true).apply();
+            McpService.startRelay(mcpHandler, mcpVersionName(),
+                    mcpRemoteId(), mcpRemoteToken());
+            toast("リモート接続を開始しました。"
+                    + "接続用プロンプトをコピーして貼るだけです");
+            requestNotificationPermissionIfNeeded();
+            syncMcpForeground();
+        } else {
+            mcpPrefs().edit()
+                    .putBoolean(PREF_MCP_REMOTE_ENABLED, false).apply();
+            McpService.stopRelay();
+            syncMcpForeground();
+            toast("リモート接続を停止しました");
+        }
+        refreshMcpLabels();
+        handler.postDelayed(this::refreshMcpLabels, 800);
+    }
+
+    /**
+     * Regenerate both the connection id and the token: the old
+     * URL stops working immediately, and a live connection is
+     * re-established under the new pair.
+     */
+    private void regenerateRemoteUrl() {
+        mcpPrefs().edit()
+                .putString(PREF_MCP_REMOTE_ID,
+                        McpRelayClient.newConnectionId())
+                .putString(PREF_MCP_REMOTE_TOKEN,
+                        McpRelayClient.newRemoteToken())
+                .apply();
+        if (mcpRemoteEnabled()) {
+            McpService.stopRelay();
+            McpService.startRelay(mcpHandler, mcpVersionName(),
+                    mcpRemoteId(), mcpRemoteToken());
+            syncMcpForeground();
+        }
+        refreshMcpLabels();
+        toast("接続URLを再生成しました（旧URLは無効です）");
+    }
+
+    /**
+     * [LAN IP, Tailscale IP] from the network interfaces; either
+     * may be null. Tailscale addresses live in the CGNAT range
+     * 100.64.0.0/10, which is how the phone is reached from the
+     * Muse VM (ACL: TCP 30000-49999, hence the 38765 listener).
+     */
+    private String[] mcpAddresses() {
+        String lan = null;
+        String lanFallback = null;
+        String tailscale = null;
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> interfaces =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                java.net.NetworkInterface ni = interfaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> addrs =
+                        ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof java.net.Inet4Address)) continue;
+                    byte[] raw = addr.getAddress();
+                    int first = raw[0] & 0xff;
+                    int second = raw[1] & 0xff;
+                    String host = addr.getHostAddress();
+                    if (first == 100 && second >= 64 && second <= 127) {
+                        if (tailscale == null) tailscale = host;
+                    } else if (addr.isSiteLocalAddress()) {
+                        if (ni.getName().startsWith("wlan")) lan = host;
+                        else if (lanFallback == null) lanFallback = host;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return new String[]{lan != null ? lan : lanFallback, tailscale};
+    }
+
+    /** Actual bound ports, or the defaults while stopped. */
+    private int[] mcpPorts() {
+        McpServer server = McpService.server;
+        if (server != null && server.isRunning()) {
+            java.util.List<Integer> bound = server.ports();
+            int lan = bound.get(0);
+            int ts = bound.size() > 1 ? bound.get(1) : lan;
+            return new int[]{lan, ts};
+        }
+        return new int[]{McpServer.LAN_PORT, McpServer.TAILSCALE_PORT};
+    }
+
+    /** LAN URL or null when Wi-Fi is not connected. */
+    private String mcpLanUrl() {
+        String ip = mcpAddresses()[0];
+        return ip == null ? null
+                : "http://" + ip + ":" + mcpPorts()[0] + "/mcp";
+    }
+
+    /** Tailscale URL or null when Tailscale is not up. */
+    private String mcpTailscaleUrl() {
+        String ip = mcpAddresses()[1];
+        return ip == null ? null
+                : "http://" + ip + ":" + mcpPorts()[1] + "/mcp";
+    }
+
+    /** URLs handed to a paired agent via POST /pair. */
+    private java.util.List<String> mcpUrlList() {
+        java.util.List<String> urls = new ArrayList<>();
+        String lan = mcpLanUrl();
+        String ts = mcpTailscaleUrl();
+        if (lan != null) urls.add(lan);
+        if (ts != null) urls.add(ts);
+        if (urls.isEmpty()) {
+            urls.add("http://127.0.0.1:" + mcpPorts()[0] + "/mcp");
+        }
+        return urls;
+    }
+
+    private void refreshMcpLabels() {
+        if (mcpRemoteStatusLabel == null) return;
+        boolean lanEnabled = mcpLanEnabled();
+        boolean remoteEnabled = mcpRemoteEnabled();
+        McpServer server = McpService.server;
+        boolean running = server != null && server.isRunning();
+        McpRelayClient relay = McpService.relayClient;
+        mcpUiGuard = true;
+        if (mcpRemoteToggleRef != null) {
+            mcpRemoteToggleRef.setChecked(remoteEnabled);
+        }
+        if (mcpToggleRef != null) mcpToggleRef.setChecked(lanEnabled);
+        mcpUiGuard = false;
+
+        // Remote status: the headline. Failure wording must read
+        // clearly to a first-time user, with the reason under it.
+        String remoteStatus;
+        String remoteReason = "";
+        if (!remoteEnabled) {
+            remoteStatus = "状態: 停止中";
+        } else if (relay == null) {
+            remoteStatus = "状態: 接続準備中…";
+        } else {
+            remoteReason = relay.reason();
+            switch (relay.state()) {
+                case CONNECTED:
+                    remoteStatus = "状態: リレー接続中"
+                            + (McpService.foregroundActive
+                                    ? "" : "・アプリ表示中のみ");
+                    break;
+                case CONNECTING:
+                    remoteStatus = "状態: リレーへ接続中…";
+                    break;
+                case RECONNECTING:
+                    remoteStatus = "状態: リレーに接続できません"
+                            + "（再試行中）";
+                    break;
+                default:
+                    remoteStatus = "状態: 切断（再接続を停止しました）";
+                    break;
+            }
+        }
+        mcpRemoteStatusLabel.setText(remoteStatus);
+        if (mcpRemoteUrlLabel != null) {
+            String id = mcpRemoteId();
+            String token = mcpRemoteToken();
+            mcpRemoteUrlLabel.setText(
+                    !id.isEmpty() && !token.isEmpty()
+                            ? McpRelayClient.clientUrl(id, token)
+                            : "リモート接続をONにすると接続URLが"
+                                    + "自動で発行されます");
+        }
+        if (mcpDetailLabel != null) {
+            StringBuilder detail = new StringBuilder();
+            if (remoteEnabled && !remoteReason.isEmpty()) {
+                detail.append(remoteReason);
+            }
+            String lanDetail = !McpService.lastError.isEmpty()
+                    ? McpService.lastError : McpService.notice;
+            if (!lanDetail.isEmpty()
+                    && detail.indexOf(lanDetail) < 0) {
+                if (detail.length() > 0) detail.append(" / ");
+                detail.append(lanDetail);
+            }
+            mcpDetailLabel.setText(detail.toString());
+            mcpDetailLabel.setVisibility(detail.length() == 0
+                    ? View.GONE : View.VISIBLE);
+        }
+
+        // LAN status (secondary, compressed at the bottom).
+        if (mcpStatusLabel != null) {
+            mcpStatusLabel.setText(running
+                    ? "LAN状態: 待ち受け中（ポート "
+                            + McpService.portsText() + "）"
+                    : !McpService.lastError.isEmpty()
+                            ? "LAN状態: 起動失敗"
+                    : lanEnabled ? "LAN状態: 起動中…"
+                    : "LAN状態: 停止中");
+        }
+        if (mcpPairLabel != null) {
+            if (running) {
+                String code = server.ensurePairingCode();
+                long remainSec = server.pairingRemainingMs() / 1000;
+                mcpPairLabel.setText("コード " + code.substring(0, 3)
+                        + " " + code.substring(3) + "（残り約"
+                        + Math.max(1, (remainSec + 59) / 60) + "分）");
+            } else {
+                mcpPairLabel.setText("コード ------");
+            }
+        }
+        if (mcpUrlLabel != null) {
+            String lan = mcpLanUrl();
+            String ts = mcpTailscaleUrl();
+            StringBuilder urlText = new StringBuilder();
+            urlText.append("LAN  ").append(lan == null
+                    ? "（Wi-Fi未接続）" : lan);
+            if (ts != null) {
+                urlText.append("\nTailscale  ").append(ts);
+            }
+            mcpUrlLabel.setText(urlText.toString());
+        }
+        if (mcpLastLabel != null) {
+            long lanLast = running ? server.lastAccessMs() : 0;
+            long remoteLast = relay != null
+                    ? relay.lastRequestMs() : 0;
+            long last = Math.max(lanLast, remoteLast);
+            if (last > 0) {
+                String when = new SimpleDateFormat("HH:mm:ss",
+                        Locale.US).format(new Date(last));
+                String client = remoteLast >= lanLast && relay != null
+                        ? relay.lastClient()
+                        : (server != null ? server.lastClient() : "");
+                mcpLastLabel.setText("最終リクエスト " + when
+                        + "（リモート "
+                        + (relay != null ? relay.requestCount() : 0)
+                        + "回 / LAN "
+                        + (server != null ? server.requestCount() : 0)
+                        + "回）"
+                        + (client.isEmpty() ? "" : " / " + client));
+            } else {
+                mcpLastLabel.setText("最終リクエスト: まだありません");
+            }
+        }
+        // Keep the pairing code / relay state display live while
+        // the MCP page is on screen.
+        handler.removeCallbacks(mcpRefreshTicker);
+        if ((running || remoteEnabled) && settingsPageIndex == 1) {
+            handler.postDelayed(mcpRefreshTicker, 10_000);
+        }
+    }
+
+    private void copyToClipboard(String label, String text) {
+        android.content.ClipboardManager clipboard =
+                (android.content.ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText(label, text));
+            toast(label + "をコピーしました");
+        }
+    }
+
+    private void showSettingsPage(int index) {
+        settingsPageIndex = index;
+        if (settingsBasicPage != null) {
+            settingsBasicPage.setVisibility(
+                    index == 0 ? View.VISIBLE : View.GONE);
+        }
+        if (settingsMcpPage != null) {
+            settingsMcpPage.setVisibility(
+                    index == 1 ? View.VISIBLE : View.GONE);
+        }
+        styleSettingsSegment(settingsSegBasic, index == 0);
+        styleSettingsSegment(settingsSegMcp, index == 1);
+        if (index == 1) refreshMcpLabels();
+    }
+
+    private void styleSettingsSegment(Button button, boolean selected) {
+        if (button == null) return;
+        Themes.Theme t = theme();
+        button.setBackground(selected ? primaryBg() : secondaryBg());
+        button.setTextColor(buttonTextColors(
+                selected ? t.onInk : t.keyText));
+    }
+
+    /**
+     * MCP settings page. First-time flow, no explanation needed:
+     * turn on remote connection, copy the connection prompt, paste
+     * it into ChatGPT / Claude. No account anywhere; the
+     * connection id + token are issued automatically on first
+     * enable. LAN / pairing code stay below as the secondary,
+     * same-network route.
+     *
+     * Height budget (measured on apksim: page area 551dp from the
+     * section label to the transport row, detail label visible):
+     * section 34 + guide/help 40 + remote toggle 44 + status 20 +
+     * detail 30 + URL silk 15 + URL 44 + copy key 48 + regen/info
+     * row 48 + LAN silk 19 + LAN row 42 + LAN status/URL 46 + LAN
+     * token row 40 + last request 30 + caution 22 = 522dp.
+     * Nothing clips at the panel bottom.
+     */
+    private void buildMcpSection(LinearLayout page) {
+        Themes.Theme t = theme();
+        page.addView(sectionLabel("MCP接続（AIエージェント連携）"));
+
+        LinearLayout guideRow = new LinearLayout(this);
+        guideRow.setOrientation(LinearLayout.HORIZONTAL);
+        guideRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView guide = new TextView(this);
+        guide.setText("登録不要。有効化してプロンプトを貼るだけ");
+        guide.setTextSize(12);
+        guide.setTextColor(t.muted);
+        guide.setLineSpacing(0, 1.25f);
+        guideRow.addView(guide, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button help = secondaryButton("ヘルプ");
+        help.setTextSize(13);
+        help.setSingleLine(true);
+        help.setContentDescription("MCP接続のヘルプを開く");
+        help.setOnClickListener(v -> showMcpHelp());
+        LinearLayout.LayoutParams helpLp =
+                new LinearLayout.LayoutParams(dp(84), dp(40));
+        helpLp.leftMargin = dp(8);
+        guideRow.addView(help, helpLp);
+        page.addView(guideRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+
+        mcpRemoteToggleRef = new CheckBox(this);
+        mcpRemoteToggleRef.setText("リモート接続を有効にする");
+        styleToggle(mcpRemoteToggleRef);
+        mcpRemoteToggleRef.setTextSize(15);
+        mcpRemoteToggleRef.setTypeface(Typeface.DEFAULT_BOLD);
+        mcpRemoteToggleRef.setChecked(mcpRemoteEnabled());
+        mcpRemoteToggleRef.setOnCheckedChangeListener((b, checked) -> {
+            if (!mcpUiGuard) setRemoteEnabled(checked);
+        });
+        page.addView(mcpRemoteToggleRef, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+
+        mcpRemoteStatusLabel = new TextView(this);
+        mcpRemoteStatusLabel.setTextSize(14);
+        mcpRemoteStatusLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        mcpRemoteStatusLabel.setTextColor(t.text);
+        mcpRemoteStatusLabel.setSingleLine(true);
+        page.addView(mcpRemoteStatusLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
+
+        // Failure reasons and fallback notices land here verbatim;
+        // enabling must never fail silently.
+        mcpDetailLabel = new TextView(this);
+        mcpDetailLabel.setTextSize(11);
+        mcpDetailLabel.setTextColor(t.muted);
+        mcpDetailLabel.setLineSpacing(0, 1.15f);
+        mcpDetailLabel.setMaxLines(2);
+        mcpDetailLabel.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        mcpDetailLabel.setVisibility(View.GONE);
+        page.addView(mcpDetailLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        page.addView(silkLabel("リモートURL（トークン入り・共有禁止）"));
+        mcpRemoteUrlLabel = new TextView(this);
+        mcpRemoteUrlLabel.setTextSize(11.5f);
+        mcpRemoteUrlLabel.setTypeface(Typeface.MONOSPACE);
+        mcpRemoteUrlLabel.setTextColor(t.text);
+        mcpRemoteUrlLabel.setTextIsSelectable(true);
+        mcpRemoteUrlLabel.setLineSpacing(0, 1.05f);
+        page.addView(mcpRemoteUrlLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+
+        Button copyPrompt = primaryButton("接続用プロンプトをコピー");
+        copyPrompt.setTextSize(15);
+        copyPrompt.setSingleLine(true);
+        copyPrompt.setOnClickListener(v -> copyMcpPrompt());
+        page.addView(copyPrompt, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+        LinearLayout remoteRow = new LinearLayout(this);
+        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        remoteRow.setPadding(0, dp(4), 0, 0);
+        Button regenUrl = secondaryButton("接続URL再生成");
+        regenUrl.setTextSize(13);
+        regenUrl.setSingleLine(true);
+        regenUrl.setContentDescription(
+                "接続URLを再生成する。旧URLは無効になります");
+        regenUrl.setOnClickListener(v -> regenerateRemoteUrl());
+        remoteRow.addView(regenUrl, new LinearLayout.LayoutParams(
+                0, dp(44), 1f));
+        Button copyInfo = secondaryButton("接続情報をコピー");
+        copyInfo.setTextSize(13);
+        copyInfo.setSingleLine(true);
+        copyInfo.setOnClickListener(v -> {
+            if (!ensureRemoteForCopy()) return;
+            copyToClipboard("接続情報", McpTools.configJson(
+                    McpRelayClient.clientHeaderUrl(mcpRemoteId()),
+                    mcpRemoteToken()));
+        });
+        LinearLayout.LayoutParams copyInfoLp =
+                new LinearLayout.LayoutParams(0, dp(44), 1f);
+        copyInfoLp.leftMargin = dp(8);
+        remoteRow.addView(copyInfo, copyInfoLp);
+        page.addView(remoteRow);
+
+        TextView lanSilk = silkLabel(
+                "LAN・TAILSCALE（同じネットワーク内・副）");
+        lanSilk.setPadding(0, dp(4), 0, 0);
+        page.addView(lanSilk);
+        LinearLayout lanRow = new LinearLayout(this);
+        lanRow.setOrientation(LinearLayout.HORIZONTAL);
+        lanRow.setGravity(Gravity.CENTER_VERTICAL);
+        mcpToggleRef = new CheckBox(this);
+        mcpToggleRef.setText("LAN接続");
+        styleToggle(mcpToggleRef);
+        mcpToggleRef.setChecked(mcpLanEnabled());
+        mcpToggleRef.setOnCheckedChangeListener((b, checked) -> {
+            if (!mcpUiGuard) setMcpEnabled(checked);
+        });
+        lanRow.addView(mcpToggleRef, new LinearLayout.LayoutParams(
+                0, dp(42), 0.9f));
+        mcpPairLabel = new TextView(this);
+        mcpPairLabel.setTextSize(13);
+        mcpPairLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        mcpPairLabel.setTextColor(t.text);
+        mcpPairLabel.setSingleLine(true);
+        mcpPairLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        lanRow.addView(mcpPairLabel, new LinearLayout.LayoutParams(
+                0, dp(42), 1.1f));
+        page.addView(lanRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+
+        mcpStatusLabel = new TextView(this);
+        mcpStatusLabel.setTextSize(11.5f);
+        mcpStatusLabel.setTextColor(t.muted);
+        mcpStatusLabel.setSingleLine(true);
+        page.addView(mcpStatusLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
+        mcpUrlLabel = new TextView(this);
+        mcpUrlLabel.setTextSize(11.5f);
+        mcpUrlLabel.setTypeface(Typeface.MONOSPACE);
+        mcpUrlLabel.setTextColor(t.muted);
+        mcpUrlLabel.setTextIsSelectable(true);
+        mcpUrlLabel.setLineSpacing(0, 1.05f);
+        page.addView(mcpUrlLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+
+        LinearLayout lanTokenRow = new LinearLayout(this);
+        lanTokenRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button regenLanToken = secondaryButton("LANトークン再生成");
+        regenLanToken.setTextSize(13);
+        regenLanToken.setSingleLine(true);
+        regenLanToken.setOnClickListener(v -> {
+            String token = McpServer.newToken();
+            mcpPrefs().edit().putString(PREF_MCP_TOKEN, token).apply();
+            McpServer server = McpService.server;
+            if (server != null) server.setToken(token);
+            refreshMcpLabels();
+            toast("LANトークンを再生成しました（旧トークンは無効）");
+        });
+        lanTokenRow.addView(regenLanToken, new LinearLayout.LayoutParams(
+                0, dp(40), 1f));
+        lanTokenRow.addView(new View(this), new LinearLayout.LayoutParams(
+                0, dp(40), 1f));
+        page.addView(lanTokenRow);
+
+        mcpLastLabel = new TextView(this);
+        mcpLastLabel.setTextSize(12);
+        mcpLastLabel.setTextColor(t.muted);
+        mcpLastLabel.setMaxLines(2);
+        mcpLastLabel.setPadding(0, dp(4), 0, 0);
+        page.addView(mcpLastLabel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+
+        TextView caution = new TextView(this);
+        caution.setText("URL共有禁止。録音・削除はMCP不可。"
+                + "終わったら無効に");
+        caution.setTextSize(12);
+        caution.setTextColor(t.muted);
+        caution.setLineSpacing(0, 1.25f);
+        page.addView(caution, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(22)));
+        refreshMcpLabels();
+    }
+
+    /**
+     * Minimal in-app help (dialog, so the one-screen settings
+     * page keeps its height budget). ChatGPT steps are the
+     * general procedure as of late 2026 and may change on their
+     * side; keep the wording short. Privacy summary matches
+     * relay/PRIVACY.md.
+     */
+    private void showMcpHelp() {
+        Themes.Theme t = theme();
+        TextView body = new TextView(this);
+        body.setTextSize(14);
+        body.setTextColor(t.text);
+        body.setLineSpacing(0, 1.35f);
+        body.setPadding(dp(20), dp(12), dp(20), dp(12));
+        body.setTextIsSelectable(true);
+        body.setText(
+                "登録は不要です。リモート接続を有効化して、"
+                + "接続用プロンプトをコピーして貼るだけです。\n\n"
+                + "■ ChatGPT\n"
+                + "開発者モードを有効化→設定→コネクタ→"
+                + "カスタムコネクタ追加→接続URL（トークン入り）を"
+                + "貼り付け（2026年末時点の一般的手順。"
+                + "ChatGPT側の変更で変わることがあります）\n\n"
+                + "■ Claude Code / Cursor\n"
+                + "接続用プロンプトをそのまま貼るか、"
+                + "「接続情報をコピー」の設定JSONを貼ってください。\n\n"
+                + "■ プライバシー\n"
+                + "リレーを通るのはJSON-RPCの内容と、受け渡し時の"
+                + "音声データです。内容は保存・ログされません。"
+                + "保持されるのは接続IDとトークンハッシュのみです。"
+                + "トークン入りURLを共有しないでください。"
+                + "接続URLを再生成すると旧URLは即無効になります。"
+                + "詳細はREADME（relay/PRIVACY.md）参照。\n\n"
+                + "■ 注意\n"
+                + "リレー経由は1リクエスト16MiBまでです"
+                + "（音声データ約12MB分）。大きい受け渡しは"
+                + "LAN接続を使うか、分割してください。"
+                + "録音開始と削除はMCPからできません。"
+                + "接続中は常駐通知が出て、通知の停止ボタンで"
+                + "リモートもLANも両方止まります。");
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        new AlertDialog.Builder(this)
+                .setTitle("MCP接続ヘルプ")
+                .setView(scroll)
+                .setPositiveButton("閉じる", null)
+                .show();
+    }
+
+    /** Copy keys work even when off: enable remote first. */
+    private boolean ensureRemoteForCopy() {
+        if (!mcpRemoteEnabled()) {
+            setRemoteEnabled(true);
+        }
+        return mcpRemoteEnabled() && !mcpRemoteId().isEmpty()
+                && !mcpRemoteToken().isEmpty();
+    }
+
+    private void copyMcpPrompt() {
+        if (!ensureRemoteForCopy()) return;
+        McpServer server = McpService.server;
+        boolean lanRunning = server != null && server.isRunning();
+        copyToClipboard("接続用プロンプト",
+                McpTools.connectionPrompt(
+                        McpRelayClient.clientUrl(
+                                mcpRemoteId(), mcpRemoteToken()),
+                        McpRelayClient.clientHeaderUrl(mcpRemoteId()),
+                        mcpRemoteToken(),
+                        lanRunning ? mcpLanUrl() : null,
+                        lanRunning ? mcpTailscaleUrl() : null,
+                        mcpToken()));
+    }
+
+    // ---- tool dispatch (runs on a server worker thread) ----
+
+    private interface UiTask<T> { T run() throws Exception; }
+
+    /** Run a short state access on the UI thread and wait for it. */
+    private <T> T onUi(UiTask<T> task) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) return task.run();
+        java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        Object[] box = new Object[2];
+        handler.post(() -> {
+            try {
+                box[0] = task.run();
+            } catch (Exception e) {
+                box[1] = e;
+            }
+            latch.countDown();
+        });
+        if (!latch.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new Exception("アプリ側の応答がありません");
+        }
+        if (box[1] != null) throw (Exception) box[1];
+        @SuppressWarnings("unchecked") T value = (T) box[0];
+        return value;
+    }
+
+    private List<Mixer.Track> mcpTrackSnapshot() throws Exception {
+        return onUi(() -> new ArrayList<>(tracks));
+    }
+
+    private Mixer.Track mcpTrackAt(java.util.Map<String, Object> args)
+            throws Exception {
+        int index = (int) McpJson.num(args, "trackIndex", -1);
+        List<Mixer.Track> snapshot = mcpTrackSnapshot();
+        if (index < 0 || index >= snapshot.size()) {
+            throw new Exception("trackIndexが範囲外です（トラック"
+                    + snapshot.size() + "本）");
+        }
+        return snapshot.get(index);
+    }
+
+    private void mcpRefreshUi(String status) {
+        handler.post(() -> {
+            rebuildTrackUi();
+            scheduleRender();
+            updateControls();
+            if (status != null) setStatusText(status);
+        });
+    }
+
+    private Object mcpCallTool(String name,
+                               java.util.Map<String, Object> args)
+            throws Exception {
+        switch (name) {
+            case "get_status": return mcpStatus();
+            case "list_projects": return mcpListProjects();
+            case "list_tracks": return mcpListTracks();
+            case "get_track_analysis":
+                return McpTools.analyzeTrack(mcpTrackAt(args), SAMPLE_RATE);
+            case "auto_mix": return mcpAutoMix();
+            case "pitch_correct": return mcpPitchCorrect(args);
+            case "create_harmony_voices": return mcpHarmony(args);
+            case "set_track_mixer": return mcpSetTrackMixer(args);
+            case "export_audio": return mcpExportAudio(args);
+            case "export_stems": return mcpExportStems(args);
+            case "export_midi_notes": return mcpExportMidi(args);
+            case "export_handoff": return mcpExportHandoff(args);
+            case "import_handoff": return mcpImportHandoff(args);
+            case "render_video": return mcpRenderVideo(args);
+            default: throw new Exception("unknown tool: " + name);
+        }
+    }
+
+    private java.util.Map<String, Object> mcpStatus() throws Exception {
+        return onUi(() -> {
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("app", "utAIte WR-25");
+            try {
+                m.put("version", getPackageManager()
+                        .getPackageInfo(getPackageName(), 0).versionName);
+            } catch (Exception ignored) {}
+            m.put("projectName", currentProjectName);
+            m.put("title", titleText);
+            m.put("trackCount", tracks.size());
+            m.put("maxTracks", MAX_TRACKS);
+            m.put("selectedTrack", selectedTrack);
+            m.put("playing", playing);
+            m.put("recording", recording);
+            m.put("exporting", exporting);
+            m.put("durationSec", McpJson.round2(
+                    timelineFrames() / (double) SAMPLE_RATE));
+            m.put("trimStartPermille", trimStartPermille);
+            m.put("trimEndPermille", trimEndPermille);
+            m.put("bpm", projectBpm);
+            m.put("videoStyle", videoStyle);
+            java.util.Map<String, Object> masterMap =
+                    new java.util.LinkedHashMap<>();
+            masterMap.put("normalize", master.normalize);
+            masterMap.put("loudness", master.loudness);
+            masterMap.put("targetLufs", master.targetLufs);
+            masterMap.put("limiter", master.limiter);
+            masterMap.put("glue", McpJson.round2(master.glue));
+            m.put("master", masterMap);
+            return m;
+        });
+    }
+
+    private java.util.Map<String, Object> mcpListProjects() {
+        List<Object> list = new ArrayList<>();
+        for (ProjectStore.ProjectInfo info
+                : ProjectStore.listProjects(projectsRoot(), false)) {
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("id", info.data.id);
+            m.put("name", info.data.name);
+            m.put("title", info.data.title);
+            m.put("trackCount", info.data.tracks.size());
+            m.put("durationSec", McpJson.round2(
+                    info.data.durationFrames(SAMPLE_RATE)
+                            / (double) SAMPLE_RATE));
+            m.put("sizeBytes", info.sizeBytes);
+            m.put("updatedAtMs", info.data.updatedAtMs);
+            list.add(m);
+        }
+        java.util.Map<String, Object> result =
+                new java.util.LinkedHashMap<>();
+        result.put("projects", list);
+        result.put("currentProjectId", currentProjectId);
+        return result;
+    }
+
+    private java.util.Map<String, Object> mcpListTracks() throws Exception {
+        List<Mixer.Track> snapshot = mcpTrackSnapshot();
+        List<Object> list = new ArrayList<>();
+        for (int i = 0; i < snapshot.size(); i++) {
+            list.add(McpTools.trackSummary(i, snapshot.get(i), SAMPLE_RATE));
+        }
+        java.util.Map<String, Object> result =
+                new java.util.LinkedHashMap<>();
+        result.put("tracks", list);
+        result.put("selectedTrack", selectedTrack);
+        return result;
+    }
+
+    private java.util.Map<String, Object> mcpAutoMix() throws Exception {
+        AutoMix.Result result = onUi(() -> {
+            if (tracks.isEmpty()) {
+                throw new Exception("トラックがありません");
+            }
+            AutoMix.Result r = AutoMix.apply(tracks, master);
+            if (r == null) {
+                throw new Exception("音のあるトラックがありません");
+            }
+            rebuildMasterPanel();
+            rebuildTrackUi();
+            scheduleRender();
+            setStatusText(r.summary);
+            return r;
+        });
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("summary", result.summary);
+        m.put("mixedTracks", result.mixedTracks);
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpPitchCorrect(
+            java.util.Map<String, Object> args) throws Exception {
+        Mixer.Track track = mcpTrackAt(args);
+        if (!TrackRole.isVocalLike(track.role)) {
+            throw new Exception("「" + track.name + "」は"
+                    + TrackRole.label(track.role)
+                    + "レーンなのでピッチ補正しません");
+        }
+        double strength = McpJson.clamp(
+                McpJson.num(args, "strength", 0.75), 0, 1);
+        double flex = McpJson.clamp(
+                McpJson.num(args, "flexTune", 0.5), 0, 1);
+        short[] source = onUi(() -> editOriginals.getOrDefault(
+                track, track.pcm));
+        PitchEdit.Analysis analysis = PitchEdit.analyze(
+                source, SAMPLE_RATE, editKeyRoot, editScale);
+        MusicTheory.KeyResult key = MusicTheory.detectKey(analysis.blobs);
+        if (key.confidence > 0.3) {
+            PitchEdit.resnap(analysis, key.keyRoot, key.scale);
+        }
+        short[] processed = PitchEdit.synthesize(
+                source, analysis, analysis.blobs, strength, 25, flex);
+        onUi(() -> {
+            editOriginals.put(track, source);
+            editProcessed.put(track, processed);
+            editAnalyses.put(track, analysis);
+            track.pcm = processed;
+            track.pcmDirty = true;
+            return null;
+        });
+        mcpRefreshUi("MCP: ピッチ補正を適用しました");
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("track", track.name);
+        m.put("strength", strength);
+        m.put("noteCount", analysis.blobs.size());
+        m.put("meanDeviationCents",
+                McpJson.round2(analysis.meanDeviationCents()));
+        m.put("detectedKey", key.label());
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpHarmony(
+            java.util.Map<String, Object> args) throws Exception {
+        Mixer.Track track = mcpTrackAt(args);
+        if (!TrackRole.isVocalLike(track.role)) {
+            throw new Exception("伴奏レーンからはハモリを作りません");
+        }
+        String preset = McpJson.str(args, "preset", "sandwich");
+        List<Harmony.Voice> voices = McpTools.harmonyVoices(preset);
+        if (voices.isEmpty()) {
+            throw new Exception("presetが不正です: " + preset);
+        }
+        Harmony.Chord chord = null;
+        String chordName = McpJson.str(args, "chord", "");
+        if (!chordName.isEmpty()) {
+            chord = Harmony.parseChord(chordName);
+            if (chord == null) {
+                throw new Exception("コードを読み取れませんでした: "
+                        + chordName);
+            }
+        }
+        int trackCount = mcpTrackSnapshot().size();
+        if (trackCount >= MAX_TRACKS) {
+            throw new Exception("トラックは最大" + MAX_TRACKS + "本です");
+        }
+        short[] source = onUi(() -> editOriginals.getOrDefault(
+                track, track.pcm));
+        PitchEdit.Analysis analysis = PitchEdit.analyze(
+                source, SAMPLE_RATE, editKeyRoot, editScale);
+        MusicTheory.KeyResult key = MusicTheory.detectKey(analysis.blobs);
+        int keyRoot = key.confidence > 0.3 ? key.keyRoot : editKeyRoot;
+        MusicTheory.Scale scale = key.confidence > 0.3
+                ? key.scale : editScale;
+        List<short[]> rendered = new ArrayList<>();
+        for (Harmony.Voice voice : voices) {
+            List<PitchEdit.Blob> blobs = Harmony.voiceBlobs(
+                    analysis, voice, keyRoot, scale, chord);
+            rendered.add(PitchEdit.synthesize(
+                    source, analysis, blobs, 1.0, 25));
+        }
+        List<Object> added = onUi(() -> {
+            List<Object> names = new ArrayList<>();
+            int free = MAX_TRACKS - tracks.size();
+            if (free <= 0) return names;
+            if (voices.size() <= free) {
+                for (int i = 0; i < voices.size(); i++) {
+                    Harmony.Voice voice = voices.get(i);
+                    Mixer.Track harmony = new Mixer.Track(
+                            track.name + " ハモリ" + voice.label,
+                            rendered.get(i));
+                    harmony.role = TrackRole.HARMONY;
+                    harmony.gainDb = voice.volumeDb + 4;
+                    harmony.pan = voice.pan;
+                    harmony.reverb = 0.3;
+                    harmony.offsetMs = track.offsetMs + voice.delayMs;
+                    tracks.add(harmony);
+                    names.add(harmony.name);
+                }
+            } else {
+                int len = 0;
+                for (short[] pcm : rendered) {
+                    len = Math.max(len, pcm.length);
+                }
+                float[] sum = new float[len];
+                for (int i = 0; i < voices.size(); i++) {
+                    double g = Mixer.dbToGain(voices.get(i).volumeDb + 4);
+                    short[] pcm = rendered.get(i);
+                    int delay = voices.get(i).delayMs * SAMPLE_RATE / 1000;
+                    for (int n = 0; n < pcm.length && n + delay < len; n++) {
+                        sum[n + delay] += pcm[n] / 32768f * (float) g;
+                    }
+                }
+                Mixer.Track harmony = new Mixer.Track(
+                        track.name + " ハモリ" + preset,
+                        Mixer.toPcm16(interleaveMono(sum)));
+                harmony.role = TrackRole.HARMONY;
+                harmony.reverb = 0.3;
+                harmony.offsetMs = track.offsetMs;
+                tracks.add(harmony);
+                names.add(harmony.name);
+            }
+            lastVideoUri = null;
+            lastAudioUri = null;
+            return names;
+        });
+        mcpRefreshUi("MCP: ハモリを追加しました");
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("addedTracks", added);
+        m.put("preset", preset);
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpSetTrackMixer(
+            java.util.Map<String, Object> args) throws Exception {
+        Mixer.Track track = mcpTrackAt(args);
+        List<String> changed = McpTools.applyTrackParams(track, args);
+        if (changed.isEmpty()) {
+            throw new Exception("変更する項目がありません");
+        }
+        int index = (int) McpJson.num(args, "trackIndex", -1);
+        mcpRefreshUi(null);
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("changed", new ArrayList<Object>(changed));
+        m.put("track", McpTools.trackSummary(index, track, SAMPLE_RATE));
+        return m;
+    }
+
+    private Formats.AudioFormatInfo mcpAudioFormat(String id)
+            throws Exception {
+        for (Formats.AudioFormatInfo f : Formats.audioFormats()) {
+            if (f.id.equals(id)) {
+                if (!f.available) throw new Exception(f.reason);
+                return f;
+            }
+        }
+        throw new Exception("形式が不正です: " + id);
+    }
+
+    private void mcpBeginExport(String status) throws Exception {
+        if (exporting) throw new Exception("書き出し中です");
+        if (mcpTrackSnapshot().isEmpty()) {
+            throw new Exception("トラックがありません");
+        }
+        exporting = true;
+        exportCancelled.set(false);
+        handler.post(() -> {
+            setStatusText(status);
+            updateControls();
+        });
+    }
+
+    private void mcpEndExport(String status) {
+        exporting = false;
+        handler.post(() -> {
+            if (status != null) setStatusText(status);
+            updateControls();
+        });
+    }
+
+    /** Mix render with a master snapshot (server thread). */
+    private float[] mcpRenderMix(boolean loudness) throws Exception {
+        List<Mixer.Track> snapshot = mcpTrackSnapshot();
+        Mixer.Master masterSnapshot = new Mixer.Master();
+        masterSnapshot.normalize = false;
+        masterSnapshot.fadeInSec = master.fadeInSec;
+        masterSnapshot.fadeOutSec = master.fadeOutSec;
+        masterSnapshot.glue = master.glue;
+        masterSnapshot.limiter = master.limiter;
+        masterSnapshot.loudness = loudness;
+        masterSnapshot.targetLufs = master.targetLufs;
+        masterSnapshot.eqLowDb = master.eqLowDb;
+        masterSnapshot.eqMidDb = master.eqMidDb;
+        masterSnapshot.eqHighDb = master.eqHighDb;
+        return Mixer.render(snapshot, SAMPLE_RATE, masterSnapshot);
+    }
+
+    private String mcpExportBaseName() {
+        String base = titleText.trim();
+        return base.isEmpty() ? "utaite_" + timestamp()
+                : sanitizeFileName(base);
+    }
+
+    private java.util.Map<String, Object> mcpExportAudio(
+            java.util.Map<String, Object> args) throws Exception {
+        Formats.AudioFormatInfo format = mcpAudioFormat(
+                McpJson.str(args, "format", audioFormatId));
+        boolean normalize = McpJson.bool(args, "normalize", false);
+        double targetLufs = McpJson.clamp(
+                McpJson.num(args, "targetLufs", master.targetLufs),
+                -30, -5);
+        mcpBeginExport("MCP: 音声を書き出し中…");
+        try {
+            float[] mix = mcpRenderMix(master.loudness && !normalize);
+            double gainDb = 0;
+            if (normalize) {
+                gainDb = Mixer.normalizeExport(
+                        mix, SAMPLE_RATE, targetLufs, -1.0);
+            }
+            double lufs = Mixer.measureLufs(mix, SAMPLE_RATE);
+            double truePeak = Mixer.measureTruePeakDb(mix);
+            int[] trim = onUi(this::currentTrimFrames);
+            int frames = Math.max(0,
+                    Math.min(mix.length / 2, trim[1]) - trim[0]);
+            short[] pcm = new short[frames * 2];
+            for (int i = 0; i < frames; i++) {
+                int src = (trim[0] + i) * 2;
+                pcm[i * 2] = (short) Math.round(
+                        Math.max(-1, Math.min(1, mix[src])) * 32767);
+                pcm[i * 2 + 1] = (short) Math.round(
+                        Math.max(-1, Math.min(1, mix[src + 1])) * 32767);
+            }
+            File tmp = new File(getCacheDir(),
+                    "utaite-mcp-export." + format.ext);
+            AudioExporter.encode(pcm, SAMPLE_RATE, format.id, tmp,
+                    null, exportCancelled);
+            String fileName = mcpExportBaseName() + "." + format.ext;
+            Uri saved = saveToMediaStore(tmp, fileName, format.mime,
+                    Environment.DIRECTORY_MUSIC + "/utAIte", false);
+            lastAudioUri = saved;
+            lastAudioMime = format.mime;
+            mcpEndExport("MCP: 音声を保存しました");
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("savedTo", "Music/utAIte/" + fileName);
+            m.put("uri", String.valueOf(saved));
+            m.put("format", format.id);
+            m.put("durationSec", McpJson.round2(
+                    frames / (double) SAMPLE_RATE));
+            m.put("lufs", McpJson.round2(lufs));
+            m.put("truePeakDb", McpJson.round2(truePeak));
+            if (normalize) m.put("normalizeGainDb", McpJson.round2(gainDb));
+            return m;
+        } catch (Exception e) {
+            mcpEndExport("MCP: 音声書き出しに失敗しました");
+            throw e;
+        }
+    }
+
+    private java.util.Map<String, Object> mcpExportStems(
+            java.util.Map<String, Object> args) throws Exception {
+        Formats.AudioFormatInfo format = mcpAudioFormat(
+                McpJson.str(args, "format", audioFormatId));
+        mcpBeginExport("MCP: ステム書き出し中…");
+        try {
+            List<Mixer.Track> snapshot = mcpTrackSnapshot();
+            File zipFile = new File(getCacheDir(), "utaite-mcp-stems.zip");
+            List<Object> entries = new ArrayList<>();
+            try (java.util.zip.ZipOutputStream zip =
+                         new java.util.zip.ZipOutputStream(
+                                 new BufferedOutputStream(
+                                         new FileOutputStream(zipFile)))) {
+                for (int i = 0; i < snapshot.size(); i++) {
+                    Mixer.Track track = snapshot.get(i);
+                    List<Mixer.Track> solo = new ArrayList<>();
+                    solo.add(copyTrackForStem(track));
+                    Mixer.Master stemMaster = new Mixer.Master();
+                    stemMaster.normalize = false;
+                    stemMaster.loudness = master.loudness;
+                    stemMaster.targetLufs = master.targetLufs;
+                    stemMaster.limiter = master.limiter;
+                    stemMaster.glue = master.glue;
+                    float[] rendered = Mixer.render(
+                            solo, SAMPLE_RATE, stemMaster);
+                    short[] pcm = Mixer.toPcm16(rendered);
+                    File tmp = new File(getCacheDir(),
+                            "mcp-stem-" + i + "." + format.ext);
+                    AudioExporter.encode(pcm, SAMPLE_RATE, format.id, tmp,
+                            null, exportCancelled);
+                    String entryName = String.format(Locale.US,
+                            "%02d_%s.%s", i + 1,
+                            sanitizeFileName(track.name), format.ext);
+                    entries.add(entryName);
+                    zip.putNextEntry(new java.util.zip.ZipEntry(entryName));
+                    try (FileInputStream in = new FileInputStream(tmp)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) zip.write(buf, 0, n);
+                    }
+                    zip.closeEntry();
+                }
+            }
+            String fileName = mcpExportBaseName() + "_stems.zip";
+            Uri saved = saveFileToDownloads(
+                    zipFile, fileName, "application/zip");
+            mcpEndExport("MCP: ステムを保存しました");
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("savedTo", "Downloads/utAIte/" + fileName);
+            m.put("uri", String.valueOf(saved));
+            m.put("entries", entries);
+            return m;
+        } catch (Exception e) {
+            mcpEndExport("MCP: ステム書き出しに失敗しました");
+            throw e;
+        }
+    }
+
+    private java.util.Map<String, Object> mcpExportMidi(
+            java.util.Map<String, Object> args) throws Exception {
+        Mixer.Track track = mcpTrackAt(args);
+        PitchEdit.Analysis analysis = onUi(() -> editAnalyses.get(track));
+        if (analysis == null) {
+            analysis = PitchEdit.analyze(
+                    track.pcm, SAMPLE_RATE, editKeyRoot, editScale);
+            PitchEdit.Analysis computed = analysis;
+            onUi(() -> {
+                editAnalyses.put(track, computed);
+                return null;
+            });
+        }
+        List<MidiExport.Note> notes = MidiExport.blobsToNotes(
+                analysis.blobs, track.offsetMs / 1000.0);
+        if (notes.isEmpty()) {
+            throw new Exception("音符が検出できませんでした");
+        }
+        byte[] smf = MidiExport.encode(notes, projectBpm, track.name);
+        File tmp = new File(getCacheDir(), "utaite-mcp-midi.mid");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(smf);
+        }
+        String fileName = mcpExportBaseName() + ".mid";
+        Uri saved = saveFileToDownloads(tmp, fileName, "audio/midi");
+        handler.post(() -> setStatusText(
+                "MCP: MIDIを保存しました（" + notes.size() + "音符）"));
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("savedTo", "Downloads/utAIte/" + fileName);
+        m.put("uri", String.valueOf(saved));
+        m.put("noteCount", notes.size());
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpExportHandoff(
+            java.util.Map<String, Object> args) throws Exception {
+        if (mcpTrackSnapshot().isEmpty()) {
+            throw new Exception("トラックがありません");
+        }
+        Handoff.Project project = onUi(this::buildHandoffProject);
+        File tmp = new File(getCacheDir(), "utaite-mcp-handoff.zip");
+        try (OutputStream out = new BufferedOutputStream(
+                new FileOutputStream(tmp))) {
+            Handoff.write(project, out);
+        }
+        String fileName = mcpExportBaseName() + "_handoff.zip";
+        Uri saved = saveFileToDownloads(tmp, fileName, "application/zip");
+        handler.post(() -> setStatusText("MCP: 受け渡しファイルを保存しました"));
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("savedTo", "Downloads/utAIte/" + fileName);
+        m.put("uri", String.valueOf(saved));
+        m.put("sizeBytes", tmp.length());
+        if (McpJson.bool(args, "includeBase64", false)) {
+            byte[] bytes = new byte[(int) tmp.length()];
+            try (FileInputStream in = new FileInputStream(tmp)) {
+                int off = 0;
+                while (off < bytes.length) {
+                    int n = in.read(bytes, off, bytes.length - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+            }
+            m.put("zipBase64", android.util.Base64.encodeToString(
+                    bytes, android.util.Base64.NO_WRAP));
+        }
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpImportHandoff(
+            java.util.Map<String, Object> args) throws Exception {
+        String base64 = McpJson.str(args, "zipBase64", "");
+        if (base64.isEmpty()) {
+            throw new Exception("zipBase64が必要です");
+        }
+        byte[] bytes;
+        try {
+            bytes = android.util.Base64.decode(
+                    base64, android.util.Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            throw new Exception("zipBase64をデコードできませんでした");
+        }
+        Handoff.Project project = Handoff.read(
+                new java.io.ByteArrayInputStream(bytes));
+        onUi(() -> {
+            applyHandoffProject(project);
+            return null;
+        });
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("title", project.title);
+        m.put("sourceApp", project.sourceApp);
+        m.put("trackCount", Math.min(project.tracks.size(), MAX_TRACKS));
+        return m;
+    }
+
+    private java.util.Map<String, Object> mcpRenderVideo(
+            java.util.Map<String, Object> args) throws Exception {
+        String style = McpJson.str(args, "style", videoStyle);
+        String aspect = McpJson.str(args, "aspect",
+                aspectId == 101 ? "1:1" : aspectId == 102 ? "16:9" : "9:16");
+        String formatId = McpJson.str(args, "format", videoFormatId);
+        Formats.VideoFormatInfo format = null;
+        for (Formats.VideoFormatInfo f : Formats.videoFormats()) {
+            if (f.id.equals(formatId)) format = f;
+        }
+        if (format == null) {
+            throw new Exception("形式が不正です: " + formatId);
+        }
+        if (!format.available) throw new Exception(format.reason);
+        int width = "1:1".equals(aspect) ? 1080
+                : "16:9".equals(aspect) ? 1920 : 1080;
+        int height = "16:9".equals(aspect) ? 1080 : 1920;
+        mcpBeginExport("MCP: 動画を書き出し中…");
+        try {
+            onUi(() -> {
+                stopPlayback();
+                return null;
+            });
+            float[] mix = mcpRenderMix(master.loudness);
+            if (master.normalize && !master.loudness) {
+                float peak = 0f;
+                for (float v : mix) peak = Math.max(peak, Math.abs(v));
+                if (peak > 0) {
+                    float scale = 0.89f / peak;
+                    for (int i = 0; i < mix.length; i++) mix[i] *= scale;
+                }
+            }
+            short[] audio = Mixer.toPcm16(mix);
+            int[] trim = onUi(this::currentTrimFrames);
+            List<VideoExporter.Lane> lanes =
+                    "tracks".equals(style) ? onUi(this::buildExportLanes)
+                            : null;
+            File tmp = new File(getCacheDir(),
+                    "utaite-mcp-export." + format.ext);
+            VideoExporter.export(audio, SAMPLE_RATE, trim[0], trim[1],
+                    titleText.trim(), width, height, tmp, theme(), format,
+                    bgEffect,
+                    "tracks".equals(style)
+                            ? VideoExporter.Style.TRACKS
+                            : VideoExporter.Style.WAVEFORM,
+                    lanes, null, exportCancelled);
+            String fileName = mcpExportBaseName() + "." + format.ext;
+            Uri saved = saveToMediaStore(tmp, fileName, format.mime,
+                    Environment.DIRECTORY_MOVIES + "/utAIte", true);
+            lastVideoUri = saved;
+            lastVideoMime = format.mime;
+            mcpEndExport("MCP: 動画を保存しました");
+            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("savedTo", "Movies/utAIte/" + fileName);
+            m.put("uri", String.valueOf(saved));
+            m.put("style", style);
+            m.put("aspect", aspect);
+            m.put("format", format.id);
+            return m;
+        } catch (Exception e) {
+            mcpEndExport("MCP: 動画書き出しに失敗しました");
+            throw e;
+        }
+    }
+
+    // ------------------------------------------------------------------ misc
+
+    /** Mono WAV (kept for compatibility; delegates to ProjectStore). */
+    static void writeWavMono(File file, short[] pcm) throws IOException {
+        ProjectStore.writeWavMono(file, pcm, SAMPLE_RATE);
     }
 
     private String sanitizeFileName(String name) {
         String cleaned = name.replaceAll("[\\\\/:*?\"<>|\\s]+", "_").trim();
-        if (cleaned.isEmpty()) cleaned = "waveform_" + timestamp();
+        if (cleaned.isEmpty()) cleaned = "utaite_" + timestamp();
         if (cleaned.length() > 60) cleaned = cleaned.substring(0, 60);
         return cleaned;
     }

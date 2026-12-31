@@ -36,6 +36,21 @@ public class WaveMathTest {
         // peaks: empty / null
         check("peaks empty", WaveMath.peaks(new short[0], 0, 0, 5).length == 5);
         check("peaks null", WaveMath.peaks(null, 0, 0, 3).length == 3);
+        // rmsPeaks: steady sine reads ~peak, silence reads 0, gaps show
+        short[] sine = new short[4800];
+        for (int i = 0; i < sine.length; i++) {
+            sine[i] = (short) Math.round(16384
+                    * Math.sin(2 * Math.PI * 440 * i / 48000.0));
+        }
+        float[] rms = WaveMath.rmsPeaks(sine, 10);
+        near("rms sine ~0.5", rms[5], 0.5, 0.02);
+        short[] halfGap = new short[4800];
+        System.arraycopy(sine, 0, halfGap, 0, 2400);
+        float[] rmsHalf = WaveMath.rmsPeaks(halfGap, 10);
+        check("rms gap silent", rmsHalf[9] == 0f);
+        check("rms gap sounding", rmsHalf[0] > 0.4f);
+        check("rms empty", WaveMath.rmsPeaks(new short[0], 4).length == 4);
+        check("rms null", WaveMath.rmsPeaks(null, 4).length == 4);
 
         // rms of constant half-scale signal = 0.5
         short[] half = new short[1000];

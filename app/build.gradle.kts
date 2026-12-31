@@ -31,13 +31,14 @@ val hasSigning = signingProps != null && signingStore != null && signingStore.is
 android {
     namespace = "com.mct.waverec"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "com.mct.waverec"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 21
+        versionName = "2.12.0"
     }
 
     if (hasSigning) {

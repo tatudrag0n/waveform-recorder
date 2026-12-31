@@ -3,7 +3,9 @@ package com.mct.waverec;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.media.MediaCodec;
@@ -28,19 +30,24 @@ import java.nio.FloatBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Waveform-video exporter: H.264 (MediaCodec, COLOR_FormatSurface) +
- * AAC, muxed with MediaMuxer into MP4.
+ * Waveform-video exporter: video (H.264 / VP8 / VP9 via MediaCodec,
+ * COLOR_FormatSurface) + stereo audio (AAC / Opus / Vorbis), muxed with
+ * MediaMuxer into MP4 or WebM depending on the chosen
+ * {@link Formats.VideoFormatInfo}. Frame colors come from a
+ * {@link Themes.Theme}.
  *
  * Frames are drawn with Canvas into a reusable Bitmap, uploaded as a
  * GLES2 texture, and rendered onto the encoder's input Surface. This is
  * the standard surface-input path (same approach as Grafika's
  * EncodeAndMuxTest): lockCanvas() directly on an encoder Surface is
- * avoided because its behavior varies by device/vendor.
+ * avoided because its behavior varies by device/vendor. The same path
+ * is used for VP8/VP9; whether a given device's VP encoder accepts
+ * surface input is part of format availability (see Formats).
  *
- * Video and audio are first encoded to separate temporary MP4s, then
- * remuxed (stream copy) into the final file. That keeps each encoder
- * loop simple and avoids interleaving deadlocks while the muxer waits
- * for both track formats.
+ * Video and audio are first encoded to separate temporary files (same
+ * container format as the final output), then remuxed (stream copy)
+ * into the final file. That keeps each encoder loop simple and avoids
+ * interleaving deadlocks while the muxer waits for both track formats.
  */
 public final class VideoExporter {
 
@@ -54,29 +61,86 @@ public final class VideoExporter {
 
     public static final int FPS = 30;
 
+    /** Video visual style: single waveform, or scrolling track lanes. */
+    public enum Style { WAVEFORM, TRACKS }
+
+    /** One lane for the TRACKS style. Peaks are per-second-rate buckets. */
+    public static final class Lane {
+        public String name = "";
+        public float[] peaks = new float[0];
+        public double peaksPerSec = 20;
+        public double offsetSec = 0;
+        public double durationSec = 0;
+        public boolean audible = true;
+
+        public Lane() {}
+
+        public Lane(String name, float[] peaks, double peaksPerSec,
+                    double offsetSec, double durationSec, boolean audible) {
+            this.name = name;
+            this.peaks = peaks;
+            this.peaksPerSec = peaksPerSec;
+            this.offsetSec = offsetSec;
+            this.durationSec = durationSec;
+            this.audible = audible;
+        }
+    }
+
+    /** Stereo audio bitrate for every format (AAC / Opus / Vorbis). */
+    private static final int AUDIO_BIT_RATE = 192_000;
+
     private VideoExporter() {}
 
     /**
-     * Export pcm[startFrame, endFrame) as a waveform MP4 at outFile.
+     * Export stereoInterleaved[startFrame, endFrame) as a waveform video
+     * at outFile, drawn with {@code theme} and encoded as {@code format}.
+     * Frame indices are in stereo frames (1 frame = 2 samples: L, R).
      * Runs synchronously; call from a background thread.
      */
-    public static void export(short[] pcm, int sampleRate, int startFrame, int endFrame,
+    public static void export(short[] stereoInterleaved, int sampleRate,
+                              int startFrame, int endFrame,
                               String title, int width, int height, File outFile,
+                              Themes.Theme theme, Formats.VideoFormatInfo format,
+                              boolean bgEffect,
                               ProgressListener progress, AtomicBoolean cancelled)
             throws Exception {
+        export(stereoInterleaved, sampleRate, startFrame, endFrame, title,
+                width, height, outFile, theme, format, bgEffect,
+                Style.WAVEFORM, null, progress, cancelled);
+    }
+
+    public static void export(short[] stereoInterleaved, int sampleRate,
+                              int startFrame, int endFrame,
+                              String title, int width, int height, File outFile,
+                              Themes.Theme theme, Formats.VideoFormatInfo format,
+                              boolean bgEffect, Style style,
+                              java.util.List<Lane> lanes,
+                              ProgressListener progress, AtomicBoolean cancelled)
+            throws Exception {
+        int availFrames = stereoInterleaved == null ? 0 : stereoInterleaved.length / 2;
+        startFrame = WaveMath.clamp(startFrame, 0, availFrames);
+        endFrame = WaveMath.clamp(endFrame, startFrame, availFrames);
         int frames = Math.max(1, endFrame - startFrame);
         double durationSec = frames / (double) sampleRate;
+        // 4:2:0 encoders (VP8/VP9 in particular) reject odd dimensions.
+        width = Math.max(2, width & ~1);
+        height = Math.max(2, height & ~1);
+
         File dir = outFile.getParentFile();
         if (dir != null && !dir.exists()) dir.mkdirs();
-        File videoTmp = new File(dir, "export-video-tmp.mp4");
-        File audioTmp = new File(dir, "export-audio-tmp.m4a");
+        String ext = tempExt(format);
+        File videoTmp = new File(dir, "export-video-tmp." + ext);
+        File audioTmp = new File(dir, "export-audio-tmp." + ext);
         try {
-            encodeVideo(pcm, startFrame, endFrame, durationSec, title,
-                    width, height, videoTmp, progress, cancelled);
+            encodeVideo(stereoInterleaved, startFrame, endFrame, durationSec, title,
+                    width, height, videoTmp, theme, format, bgEffect,
+                    style, lanes, startFrame / (double) sampleRate,
+                    progress, cancelled);
             checkCancelled(cancelled);
-            encodeAudio(pcm, sampleRate, startFrame, endFrame, audioTmp, progress, cancelled);
+            encodeAudio(stereoInterleaved, sampleRate, startFrame, endFrame,
+                    audioTmp, format, progress, cancelled);
             checkCancelled(cancelled);
-            remux(videoTmp, audioTmp, outFile, cancelled);
+            remux(videoTmp, audioTmp, outFile, format.muxerFormat, cancelled);
             if (progress != null) progress.onProgress(1f);
         } finally {
             //noinspection ResultOfMethodCallIgnored
@@ -86,41 +150,57 @@ public final class VideoExporter {
         }
     }
 
+    /** Container extension without a leading dot, for temp file names. */
+    private static String tempExt(Formats.VideoFormatInfo format) {
+        String ext = format.ext;
+        if (ext == null || ext.isEmpty()) return "mp4";
+        return ext.startsWith(".") ? ext.substring(1) : ext;
+    }
+
     private static void checkCancelled(AtomicBoolean cancelled) throws CancelledException {
         if (cancelled != null && cancelled.get()) throw new CancelledException();
     }
 
     // ---------------------------------------------------------------- video
 
-    private static void encodeVideo(short[] pcm, int startFrame, int endFrame,
+    private static void encodeVideo(short[] stereoInterleaved, int startFrame, int endFrame,
                                     double durationSec, String title,
                                     int width, int height, File outFile,
+                                    Themes.Theme theme, Formats.VideoFormatInfo format,
+                                    boolean bgEffect, Style style,
+                                    java.util.List<Lane> lanes, double trimStartSec,
                                     ProgressListener progress, AtomicBoolean cancelled)
             throws Exception {
         int barCount = width > height ? 96 : 72;
-        float[] peaks = WaveMath.peaks(pcm, startFrame, endFrame, barCount);
+        float[] peaks = WaveMath.peaksStereo(stereoInterleaved, startFrame, endFrame, barCount);
         int frameCount = WaveMath.frameCount(durationSec, FPS);
 
-        MediaFormat format = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-        int bitRate = (int) Math.min(12_000_000L,
-                Math.max(4_000_000L, (long) width * height * FPS * 0.12));
-        format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+        MediaFormat mediaFormat = MediaFormat.createVideoFormat(
+                format.videoMime, width, height);
+        // VP8 is less efficient than H.264 at the same bitrate (and the
+        // software VP9 encoder is quality-limited by speed anyway), so
+        // give the VP family a somewhat higher budget.
+        boolean vp = MediaFormat.MIMETYPE_VIDEO_VP8.equals(format.videoMime)
+                || MediaFormat.MIMETYPE_VIDEO_VP9.equals(format.videoMime);
+        double bitsPerPixel = vp ? 0.16 : 0.12;
+        long bitRateCap = vp ? 16_000_000L : 12_000_000L;
+        int bitRate = (int) Math.min(bitRateCap,
+                Math.max(4_000_000L, (long) ((long) width * height * FPS * bitsPerPixel)));
+        mediaFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
+        mediaFormat.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
+        mediaFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        mediaFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
 
-        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        MediaCodec codec = MediaCodec.createEncoderByType(format.videoMime);
         MediaMuxer muxer = null;
         EglCore egl = null;
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             Surface inputSurface = codec.createInputSurface();
             codec.start();
-            muxer = new MediaMuxer(outFile.getAbsolutePath(),
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            muxer = new MediaMuxer(outFile.getAbsolutePath(), format.muxerFormat);
             egl = new EglCore(inputSurface, width, height);
             TextureRenderer renderer = new TextureRenderer();
             renderer.uploadBitmap(bitmap, true);
@@ -133,7 +213,13 @@ public final class VideoExporter {
                 checkCancelled(cancelled);
                 float frac = WaveMath.frameProgress(i, frameCount);
                 double elapsed = durationSec * frac;
-                drawFrame(bitmap, peaks, frac, title, elapsed, durationSec, width, height);
+                if (style == Style.TRACKS && lanes != null && !lanes.isEmpty()) {
+                    drawTracksFrame(bitmap, lanes, trimStartSec + elapsed,
+                            elapsed, durationSec, title, width, height, theme);
+                } else {
+                    drawFrame(bitmap, peaks, frac, title, elapsed, durationSec,
+                            width, height, theme, bgEffect);
+                }
                 renderer.uploadBitmap(bitmap, false);
                 renderer.draw();
                 egl.setPresentationTime(WaveMath.framePtsUs(i, FPS) * 1000L);
@@ -201,24 +287,27 @@ public final class VideoExporter {
 
     // ---------------------------------------------------------------- audio
 
-    private static void encodeAudio(short[] pcm, int sampleRate,
+    private static void encodeAudio(short[] stereoInterleaved, int sampleRate,
                                     int startFrame, int endFrame, File outFile,
+                                    Formats.VideoFormatInfo format,
                                     ProgressListener progress, AtomicBoolean cancelled)
             throws Exception {
-        MediaFormat format = MediaFormat.createAudioFormat(
-                MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, 128_000);
-        format.setInteger(MediaFormat.KEY_AAC_PROFILE,
-                MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384);
+        MediaFormat mediaFormat = MediaFormat.createAudioFormat(
+                format.audioMime, sampleRate, 2);
+        mediaFormat.setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BIT_RATE);
+        if (MediaFormat.MIMETYPE_AUDIO_AAC.equals(format.audioMime)) {
+            // AAC-LC profile; Opus/Vorbis take no profile key.
+            mediaFormat.setInteger(MediaFormat.KEY_AAC_PROFILE,
+                    MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+        }
+        mediaFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32_768);
 
-        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+        MediaCodec codec = MediaCodec.createEncoderByType(format.audioMime);
         MediaMuxer muxer = null;
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             codec.start();
-            muxer = new MediaMuxer(outFile.getAbsolutePath(),
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            muxer = new MediaMuxer(outFile.getAbsolutePath(), format.muxerFormat);
 
             int trackIndex = -1;
             boolean muxerStarted = false;
@@ -239,17 +328,22 @@ public final class VideoExporter {
                         in.clear();
                         int remaining = totalFrames - fedFrames;
                         int n = Math.min(chunkFrames, remaining);
-                        // Respect the buffer's actual capacity (2 bytes/sample).
-                        n = Math.min(n, in.capacity() / 2);
-                        for (int i = 0; i < n; i++) {
-                            short s = pcm[startFrame + fedFrames + i];
+                        // Respect the buffer's actual capacity
+                        // (4 bytes per stereo frame: L + R, 16-bit each).
+                        n = Math.min(n, in.capacity() / 4);
+                        if (n <= 0 && remaining > 0) {
+                            throw new IOException("audio input buffer too small");
+                        }
+                        int base = (startFrame + fedFrames) * 2;
+                        for (int i = 0; i < n * 2; i++) {
+                            short s = stereoInterleaved[base + i];
                             in.put((byte) (s & 0xff));
                             in.put((byte) ((s >> 8) & 0xff));
                         }
                         long ptsUs = (long) fedFrames * 1_000_000L / sampleRate;
                         fedFrames += n;
                         boolean eos = fedFrames >= totalFrames;
-                        codec.queueInputBuffer(inIndex, 0, n * 2, ptsUs,
+                        codec.queueInputBuffer(inIndex, 0, n * 4, ptsUs,
                                 eos ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
                         inputDone = eos;
                         if (progress != null && totalFrames > 0) {
@@ -289,7 +383,7 @@ public final class VideoExporter {
     // ---------------------------------------------------------------- remux
 
     private static void remux(File videoFile, File audioFile, File outFile,
-                              AtomicBoolean cancelled) throws Exception {
+                              int muxerFormat, AtomicBoolean cancelled) throws Exception {
         MediaExtractor videoEx = new MediaExtractor();
         MediaExtractor audioEx = new MediaExtractor();
         MediaMuxer muxer = null;
@@ -304,8 +398,7 @@ public final class VideoExporter {
             videoEx.selectTrack(vTrackIn);
             audioEx.selectTrack(aTrackIn);
 
-            muxer = new MediaMuxer(outFile.getAbsolutePath(),
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+            muxer = new MediaMuxer(outFile.getAbsolutePath(), muxerFormat);
             int vTrackOut = muxer.addTrack(videoEx.getTrackFormat(vTrackIn));
             int aTrackOut = muxer.addTrack(audioEx.getTrackFormat(aTrackIn));
             muxer.start();
@@ -363,33 +456,39 @@ public final class VideoExporter {
 
     // ------------------------------------------------------------- drawing
 
-    private static final int COL_BG = Color.WHITE;
-    private static final int COL_PURPLE = Color.rgb(124, 58, 237);
-    private static final int COL_PURPLE_DARK = Color.rgb(91, 33, 182);
-    private static final int COL_PALE = Color.rgb(221, 214, 254);
-    private static final int COL_SOFT = Color.rgb(245, 243, 255);
-    private static final int COL_TEXT = Color.rgb(36, 27, 58);
-
     static void drawFrame(Bitmap bitmap, float[] peaks, float progress, String title,
-                          double elapsedSec, double totalSec, int width, int height) {
+                          double elapsedSec, double totalSec, int width, int height,
+                          Themes.Theme theme, boolean bgEffect) {
         Canvas canvas = new Canvas(bitmap);
         float u = Math.min(width, height) / 1080f; // unit scale
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        canvas.drawColor(COL_BG);
+        paint.setDither(true);
+        // Ground gradient, same light as the app (no flat fill).
+        int groundTop = theme.dark ? Material.shift(theme.bg, 0.045f)
+                : theme.bg;
+        int groundBottom = theme.dark ? theme.bg
+                : Material.shift(theme.bg, -0.052f);
+        paint.setShader(new LinearGradient(0, 0, 0, height,
+                groundTop, groundBottom, Shader.TileMode.CLAMP));
+        canvas.drawRect(0, 0, width, height, paint);
+        paint.setShader(null);
 
-        // Soft lavender disc behind the waveform + small accent dots.
-        paint.setColor(COL_SOFT);
-        float discR = Math.min(width, height) * 0.42f;
-        canvas.drawCircle(width * 0.82f, height * 0.30f, discR, paint);
-        paint.setColor(COL_PALE);
-        canvas.drawCircle(width * 0.14f, height * 0.78f, discR * 0.45f, paint);
-        paint.setColor(COL_PURPLE);
-        canvas.drawCircle(width * 0.5f, height * 0.075f, 10f * u, paint);
+        // Decorative background effect (soft discs + accent dot).
+        // Off by default: plain background, waveform/title/time only.
+        if (bgEffect) {
+            paint.setColor(theme.surface);
+            float discR = Math.min(width, height) * 0.42f;
+            canvas.drawCircle(width * 0.82f, height * 0.30f, discR, paint);
+            paint.setColor(theme.pale);
+            canvas.drawCircle(width * 0.14f, height * 0.78f, discR * 0.45f, paint);
+            paint.setColor(theme.accent);
+            canvas.drawCircle(width * 0.5f, height * 0.075f, 10f * u, paint);
+        }
 
         // Title (up to 2 lines, ellipsized).
         String text = title == null ? "" : title.trim();
         if (!text.isEmpty()) {
-            paint.setColor(COL_TEXT);
+            paint.setColor(theme.text);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             paint.setTextAlign(Paint.Align.CENTER);
             float textSize = 68f * u;
@@ -403,35 +502,57 @@ public final class VideoExporter {
             }
         }
 
-        // Waveform bars.
+        // Waveform bars on the matte-black panel, as in the app.
         float padX = width * 0.07f;
         float innerW = width - padX * 2;
         float midY = height * 0.52f;
         float maxBarH = height * 0.30f;
+        RectF panelRect = new RectF(padX - 34f * u,
+                midY - maxBarH / 2f - 44f * u, width - padX + 34f * u,
+                midY + maxBarH / 2f + 44f * u);
+        // Soft shadow under the panel, then the matte chassis.
+        paint.setColor(Color.argb(theme.dark ? 110 : 44, 0, 0, 0));
+        RectF shadowRect = new RectF(panelRect);
+        shadowRect.offset(0, 10f * u);
+        canvas.drawRoundRect(shadowRect, 8f * u, 8f * u, paint);
+        Material.drawPanel(canvas, panelRect, 8f * u, theme, 3f * u);
+        // Bar light falloff (narrow, as in the app).
+        Shader playedShader = new LinearGradient(0, midY - maxBarH / 2f, 0,
+                midY + maxBarH / 2f, Material.shift(theme.panelAccent, 0.045f),
+                Material.shift(theme.panelAccent, -0.035f),
+                Shader.TileMode.CLAMP);
+        Shader unplayedShader = new LinearGradient(0, midY - maxBarH / 2f, 0,
+                midY + maxBarH / 2f, Color.argb(185, 255, 255, 255),
+                Color.argb(82, 255, 255, 255), Shader.TileMode.CLAMP);
         int n = peaks.length;
         float slot = innerW / n;
         float barW = Math.max(4f, slot * 0.6f);
         RectF rect = new RectF();
         for (int i = 0; i < n; i++) {
             float frac = (i + 0.5f) / n;
-            paint.setColor(frac <= progress ? COL_PURPLE : COL_PALE);
+            paint.setShader(frac <= progress ? playedShader : unplayedShader);
             float barH = Math.max(10f * u, peaks[i] * maxBarH);
             float x = padX + slot * i + (slot - barW) / 2f;
             rect.set(x, midY - barH / 2f, x + barW, midY + barH / 2f);
-            canvas.drawRoundRect(rect, barW / 2f, barW / 2f, paint);
+            canvas.drawRect(rect, paint);
         }
-        // Playhead.
+        paint.setShader(null);
+        // Playhead with a restrained glow on the panel.
         float headX = padX + innerW * Math.max(0f, Math.min(1f, progress));
-        paint.setColor(COL_PURPLE_DARK);
+        paint.setColor(Color.argb(42, 255, 255, 255));
+        paint.setStrokeWidth(16f * u);
+        canvas.drawLine(headX, midY - maxBarH / 2f - 18f * u,
+                headX, midY + maxBarH / 2f + 18f * u, paint);
+        paint.setColor(Color.WHITE);
         paint.setStrokeWidth(5f * u);
         canvas.drawLine(headX, midY - maxBarH / 2f - 18f * u,
                 headX, midY + maxBarH / 2f + 18f * u, paint);
         canvas.drawCircle(headX, midY - maxBarH / 2f - 18f * u, 11f * u, paint);
 
-        // Time + progress pill.
+        // Time + progress bar.
         paint.setTypeface(Typeface.DEFAULT);
         paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(COL_PURPLE_DARK);
+        paint.setColor(theme.text);
         paint.setTextSize(46f * u);
         String time = WaveMath.formatTime(elapsedSec) + " / " + WaveMath.formatTime(totalSec);
         canvas.drawText(time, width / 2f, height * 0.74f, paint);
@@ -440,18 +561,165 @@ public final class VideoExporter {
         float pillH = 12f * u;
         float pillX = (width - pillW) / 2f;
         float pillY = height * 0.78f;
-        paint.setColor(COL_PALE);
+        // Inset groove + gradient fill.
+        paint.setShader(new LinearGradient(0, pillY, 0, pillY + pillH,
+                Material.shift(theme.pale, -0.045f),
+                Material.shift(theme.pale, 0.035f), Shader.TileMode.CLAMP));
         rect.set(pillX, pillY, pillX + pillW, pillY + pillH);
-        canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, paint);
-        paint.setColor(COL_PURPLE);
+        canvas.drawRect(rect, paint);
+        paint.setShader(new LinearGradient(0, pillY, 0, pillY + pillH,
+                Material.shift(theme.accent, 0.07f),
+                Material.shift(theme.accent, -0.03f), Shader.TileMode.CLAMP));
         float fillW = Math.max(pillH, pillW * Math.max(0f, Math.min(1f, progress)));
         rect.set(pillX, pillY, pillX + fillW, pillY + pillH);
-        canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, paint);
+        canvas.drawRect(rect, paint);
+        paint.setShader(null);
 
         // Footer.
-        paint.setColor(Color.rgb(139, 125, 184));
+        paint.setColor(theme.muted);
         paint.setTextSize(34f * u);
-        canvas.drawText("波形レコーダー", width / 2f, height * 0.94f, paint);
+        canvas.drawText("utAIte WR-25", width / 2f, height * 0.94f, paint);
+    }
+
+
+    /**
+     * TRACKS style: lanes stacked like a DAW timeline, playhead fixed
+     * at 38% width, waveforms scrolling past it. The lane sounding at
+     * the playhead is lit in the accent; muted lanes stay dim. The
+     * bitmap is reused across frames by the caller.
+     */
+    static void drawTracksFrame(Bitmap bitmap, java.util.List<Lane> lanes,
+                                double playheadSec, double elapsedSec,
+                                double totalSec, String title,
+                                int width, int height, Themes.Theme theme) {
+        Canvas canvas = new Canvas(bitmap);
+        float u = Math.min(width, height) / 1080f;
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setDither(true);
+        int groundTop = theme.dark ? Material.shift(theme.bg, 0.045f) : theme.bg;
+        int groundBottom = theme.dark ? theme.bg
+                : Material.shift(theme.bg, -0.052f);
+        paint.setShader(new LinearGradient(0, 0, 0, height,
+                groundTop, groundBottom, Shader.TileMode.CLAMP));
+        canvas.drawRect(0, 0, width, height, paint);
+        paint.setShader(null);
+
+        String text = title == null ? "" : title.trim();
+        if (!text.isEmpty()) {
+            paint.setColor(theme.text);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTextSize(64f * u);
+            java.util.List<String> lines = wrapText(paint, text, width * 0.86f, 1);
+            canvas.drawText(lines.get(0), width / 2f, height * 0.10f, paint);
+        }
+
+        float padX = width * 0.05f;
+        float panelTop = height * 0.16f;
+        float panelBottom = height * 0.84f;
+        RectF panelRect = new RectF(padX, panelTop, width - padX, panelBottom);
+        paint.setColor(Color.argb(theme.dark ? 110 : 44, 0, 0, 0));
+        RectF shadowRect = new RectF(panelRect);
+        shadowRect.offset(0, 10f * u);
+        canvas.drawRoundRect(shadowRect, 8f * u, 8f * u, paint);
+        Material.drawPanel(canvas, panelRect, 8f * u, theme, 3f * u);
+
+        float innerLeft = panelRect.left + 26f * u;
+        float innerRight = panelRect.right - 26f * u;
+        float innerW = innerRight - innerLeft;
+        float headX = innerLeft + innerW * 0.38f;
+        double windowSec = 12.0;
+        double pxPerSec = innerW / windowSec;
+        int laneCount = Math.max(1, lanes.size());
+        float lanesTop = panelRect.top + 30f * u;
+        float lanesH = panelRect.height() - 60f * u;
+        float laneH = lanesH / laneCount;
+        RectF rect = new RectF();
+
+        canvas.save();
+        canvas.clipRect(innerLeft, lanesTop, innerRight, lanesTop + lanesH);
+        for (int li = 0; li < lanes.size(); li++) {
+            Lane lane = lanes.get(li);
+            float laneTop = lanesTop + li * laneH;
+            float midY = laneTop + laneH / 2f;
+            float maxBarH = laneH * 0.72f;
+            // Lane separator + centre line.
+            paint.setColor(Color.argb(36, 255, 255, 255));
+            canvas.drawRect(innerLeft, laneTop, innerRight,
+                    laneTop + Math.max(1f, u), paint);
+            paint.setColor(Color.argb(28, 255, 255, 255));
+            canvas.drawRect(innerLeft, midY, innerRight,
+                    midY + Math.max(1f, u), paint);
+            // Is this lane sounding at the playhead?
+            double localT = playheadSec - lane.offsetSec;
+            boolean inClip = localT >= 0 && localT <= lane.durationSec;
+            float headPeak = 0;
+            if (inClip && lane.peaks.length > 0) {
+                int idx = (int) (localT * lane.peaksPerSec);
+                if (idx >= 0 && idx < lane.peaks.length) headPeak = lane.peaks[idx];
+            }
+            boolean sounding = lane.audible && inClip && headPeak > 0.03f;
+            // Waveform bars scrolling past the fixed playhead.
+            double barSec = 1.0 / lane.peaksPerSec;
+            double startLocal = playheadSec - lane.offsetSec
+                    - (headX - innerLeft) / pxPerSec;
+            int firstIdx = Math.max(0, (int) Math.floor(startLocal / barSec));
+            int lastIdx = Math.min(lane.peaks.length - 1,
+                    (int) Math.ceil((startLocal + windowSec) / barSec));
+            float barW = Math.max(3f * u, (float) (barSec * pxPerSec * 0.62));
+            for (int i = firstIdx; i <= lastIdx; i++) {
+                double t = lane.offsetSec + i * barSec;
+                float x = headX + (float) ((t - playheadSec) * pxPerSec);
+                if (x < innerLeft - barW || x > innerRight) continue;
+                boolean past = t <= playheadSec;
+                if (!lane.audible) {
+                    paint.setColor(Color.argb(52, 255, 255, 255));
+                } else if (sounding && past) {
+                    paint.setColor(theme.panelAccent);
+                } else if (past) {
+                    paint.setColor(Color.argb(190, 255, 255, 255));
+                } else {
+                    paint.setColor(Color.argb(96, 255, 255, 255));
+                }
+                float barH = Math.max(6f * u, lane.peaks[i] * maxBarH);
+                rect.set(x, midY - barH / 2f, x + barW, midY + barH / 2f);
+                canvas.drawRect(rect, paint);
+            }
+            // Lane name silk, lit when sounding.
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextSize(30f * u);
+            paint.setTextAlign(Paint.Align.LEFT);
+            paint.setColor(sounding ? theme.panelAccent
+                    : Color.argb(200, 255, 255, 255));
+            String name = lane.name == null ? "" : lane.name;
+            if (!name.isEmpty()) {
+                canvas.drawText(name, innerLeft + 8f * u,
+                        laneTop + 38f * u, paint);
+            }
+        }
+        canvas.restore();
+
+        // Fixed playhead.
+        paint.setColor(Color.argb(42, 255, 255, 255));
+        paint.setStrokeWidth(16f * u);
+        canvas.drawLine(headX, panelTop + 16f * u, headX,
+                panelBottom - 16f * u, paint);
+        paint.setColor(Color.WHITE);
+        paint.setStrokeWidth(5f * u);
+        canvas.drawLine(headX, panelTop + 16f * u, headX,
+                panelBottom - 16f * u, paint);
+        canvas.drawCircle(headX, panelTop + 16f * u, 11f * u, paint);
+
+        paint.setTypeface(Typeface.DEFAULT);
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setColor(theme.text);
+        paint.setTextSize(46f * u);
+        canvas.drawText(WaveMath.formatTime(elapsedSec) + " / "
+                + WaveMath.formatTime(totalSec), width / 2f, height * 0.905f,
+                paint);
+        paint.setColor(theme.muted);
+        paint.setTextSize(34f * u);
+        canvas.drawText("utAIte WR-25", width / 2f, height * 0.955f, paint);
     }
 
     private static java.util.List<String> wrapText(Paint paint, String text,

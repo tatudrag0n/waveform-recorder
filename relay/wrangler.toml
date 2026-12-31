@@ -1,0 +1,51 @@
+# utAIte WR-25 remote MCP relay (public, multi-tenant, zero-registration).
+# Deploying is a separate, explicitly approved step. Nothing in this file
+# takes effect until `wrangler deploy` is run by a human-approved process.
+# The configuration targets the Workers Free plan only: no paid features,
+# and exceeding a free-plan quota makes requests fail rather than billing.
+name = "utaite-relay"
+main = "src/index.js"
+compatibility_date = "2026-06-01"
+
+# Until the custom domain is enabled, the relay is reachable on the
+# account's *.workers.dev subdomain. After the custom domain works, this
+# can be set to false to close the workers.dev route.
+workers_dev = true
+
+routes = [
+  { pattern = "utaite.mct-official.com", custom_domain = true },
+]
+
+# Observability/logs stay off: request URLs for header-less clients carry
+# the token in the path, and JSON-RPC bodies must not be logged.
+[observability]
+enabled = false
+
+[vars]
+# Protocol/abuse limits (see README). Values are strings in wrangler vars.
+RELAY_TIMEOUT_MS = "180000"
+RELAY_RATE_LIMIT_PER_MINUTE = "120"
+RELAY_IP_RATE_LIMIT_PER_MINUTE = "1200"
+RELAY_MAX_CONCURRENT_PER_CONNECTION = "16"
+RELAY_MAX_BODY_BYTES = "16777216"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "UtaiteRelay"
+
+[[durable_objects.bindings]]
+name = "IP_LIMITER"
+class_name = "IpRateLimiter"
+
+# SQLite-backed Durable Objects are required on the Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UtaiteRelay", "IpRateLimiter"]
+
+# --- Custom domain (enabled 2026-12-31 with owner approval) ----------------
+# The production base URL is https://utaite.mct-official.com . To change the
+# subdomain, change it here AND in the Android app's relay base-URL setting
+# (they must match). Uncommenting requires that mct-official.com is a zone
+# in the same Cloudflare account; wrangler then creates the DNS record and
+# certificate automatically (custom_domain route).
+#
