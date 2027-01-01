@@ -78,6 +78,7 @@ public class UtaiteFlowTest {
         postText();
         motion();
         geometry();
+        subtitleLayout();
         projectRoundTrip();
         System.out.println("UtaiteFlowTest: " + passed + " passed, "
                 + failed + " failed");
@@ -107,8 +108,9 @@ public class UtaiteFlowTest {
         near("finish target lufs", master.targetLufs, -8.5, 1e-9);
         check("finish loudness+limiter", master.loudness && master.limiter);
         check("finish blobs for subtitles", !r.vocalBlobs.isEmpty());
-        check("finish summary mentions master",
-                r.summary.contains("-8.5 LUFS"));
+        check("finish summary plain words",
+                r.summary.contains("投稿向けの音圧")
+                        && !r.summary.contains("LUFS"));
 
         // ミックス実測: ラウドネスが目標近傍、ピークは天井以下。
         float[] mix = Mixer.render(tracks, SR, master);
@@ -277,6 +279,93 @@ public class UtaiteFlowTest {
         check("six styles", UtaiteFlow.STYLE_IDS.length == 6);
     }
 
+    static void subtitleLayout() {
+        // 縦型9:16（分析: 56-84px・最大幅72-80%・下端65-72%・中心45%）。
+        UtaiteFlow.SubtitleLayout p =
+                UtaiteFlow.subtitleLayout(1080, 1920, false);
+        check("subtitle portrait size 56-84px",
+                p.currentSize >= 56 && p.currentSize <= 84);
+        check("subtitle portrait bottom safe 65-72%",
+                p.bottomFrac >= 0.65 && p.bottomFrac <= 0.72);
+        check("subtitle portrait center 45%",
+                Math.abs(p.centerXFrac - 0.45) < 0.01);
+        check("subtitle next 60-75%",
+                p.nextSize >= p.currentSize * 0.60
+                        && p.nextSize <= p.currentSize * 0.75);
+        check("subtitle portrait max width 72-80%",
+                p.maxWidth >= 1080 * 0.72 && p.maxWidth <= 1080 * 0.80);
+        // 横型16:9（分析: 下部型48-72px・最大幅84-90%・下端82-90%）。
+        UtaiteFlow.SubtitleLayout l =
+                UtaiteFlow.subtitleLayout(1920, 1080, false);
+        check("subtitle landscape size 48-72px",
+                l.currentSize >= 48 && l.currentSize <= 72);
+        check("subtitle landscape bottom 82-90%",
+                l.bottomFrac >= 0.82 && l.bottomFrac <= 0.90);
+        check("subtitle landscape max width 84-90%",
+                l.maxWidth >= 1920 * 0.84 && l.maxWidth <= 1920 * 0.90);
+        // 正方形は中央からやや下。
+        UtaiteFlow.SubtitleLayout s =
+                UtaiteFlow.subtitleLayout(1080, 1080, false);
+        check("subtitle square size", s.currentSize >= 56
+                && s.bottomFrac >= 0.80 && s.bottomFrac <= 0.90);
+        // カラオケ強調サイズ（縦72-96px / 横72-110px）。
+        double kp = UtaiteFlow.subtitleLayout(1080, 1920, true).currentSize;
+        double kl = UtaiteFlow.subtitleLayout(1920, 1080, true).currentSize;
+        check("karaoke portrait 72-96px", kp >= 72 && kp <= 96);
+        check("karaoke landscape 72-110px", kl >= 72 && kl <= 110);
+        // カラオケは通常字幕より大きい。シンプル歌詞はさらに大きい。
+        check("karaoke bigger", UtaiteFlow.subtitleLayout(1080, 1920, true)
+                .currentSize > p.currentSize);
+        check("center lyric biggest",
+                UtaiteFlow.centerLyricSize(1080, 1920) > p.currentSize);
+
+        // 折り返し: 短い行は1行、長い行は2行まで、空行は空。
+        check("wrap short", UtaiteFlow.wrapLyric("かぜのなかへ", 11, 2)
+                .size() == 1);
+        List<String> longJa = UtaiteFlow.wrapLyric(
+                "あさのひかりにうたをのせてかぜのなかへあるきだそう", 11, 2);
+        check("wrap long ja two lines", longJa.size() == 2);
+        boolean fits = true;
+        for (String line : longJa) {
+            if (UtaiteFlow.lyricUnits(line) > 11.6) fits = false;
+        }
+        check("wrap long ja fits", fits);
+        // 2行折り返しは行長を均し、孤立した短い2行目を作らない。
+        List<String> balanced = UtaiteFlow.wrapLyric(
+                "かぜのなかへ あるきだそう", 10.8, 2);
+        check("wrap balanced", balanced.size() == 2
+                && balanced.get(0).equals("かぜのなかへ")
+                && balanced.get(1).equals("あるきだそう"));
+        check("wrap empty", UtaiteFlow.wrapLyric("  ", 11, 2).isEmpty());
+        check("wrap null", UtaiteFlow.wrapLyric(null, 11, 2).isEmpty());
+        // 英語は単語境界で切れ、単語が割れない。
+        List<String> en = UtaiteFlow.wrapLyric(
+                "walking through the morning light with you", 11, 2);
+        check("wrap english two lines", en.size() == 2);
+        check("wrap english word boundary",
+                !en.get(0).endsWith("mornin")
+                        && en.get(0).trim().endsWith("the")
+                        || en.get(0).trim().endsWith("morning"));
+        // 極端に長い行は…で終わり、行数は上限内。
+        List<String> huge = UtaiteFlow.wrapLyric(
+                "あ".repeat(80), 11, 2);
+        check("wrap huge ellipsized", huge.size() == 2
+                && huge.get(1).endsWith("…"));
+
+        // プレビューfit: 縦は高さ、横は幅、正方形は短辺に張り付く。
+        int[] fitP = UtaiteFlow.previewFit(760, 1000, 9, 16);
+        check("preview fit portrait", fitP[1] == 1000 && fitP[0] == 562
+                || fitP[0] == 563);
+        int[] fitL = UtaiteFlow.previewFit(760, 1000, 16, 9);
+        check("preview fit landscape", fitL[0] == 760 && fitL[1] == 427
+                || fitL[1] == 428);
+        int[] fitS = UtaiteFlow.previewFit(760, 1000, 1, 1);
+        check("preview fit square", fitS[0] == 760 && fitS[1] == 760);
+        int[] fitTall = UtaiteFlow.previewFit(760, 500, 9, 16);
+        check("preview fit short box", fitTall[1] == 500
+                && fitTall[0] < 760);
+    }
+
     static void projectRoundTrip() {
         ProjectStore.ProjectData d = new ProjectStore.ProjectData();
         d.id = "ptest";
@@ -297,6 +386,8 @@ public class UtaiteFlowTest {
         d.flowCharacterScale = 1.25;
         d.flowCharacterOutline = true;
         d.flowSwayOn = false;
+        d.flowSimpleMode = false;
+        d.flowPitchStrength = 0.7;
         ProjectStore.ProjectData back =
                 ProjectStore.fromJson(ProjectStore.toJson(d));
         check("project style", UtaiteFlow.STYLE_KARAOKE.equals(back.videoStyle));
@@ -314,5 +405,7 @@ public class UtaiteFlowTest {
         near("project scale", back.flowCharacterScale, 1.25, 1e-6);
         check("project toggles", back.flowCharacterOutline
                 && !back.flowSwayOn && back.flowLipSyncOn);
+        check("project mode saved", !back.flowSimpleMode
+                && Math.abs(back.flowPitchStrength - 0.7) < 1e-6);
     }
 }

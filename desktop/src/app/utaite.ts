@@ -12,14 +12,26 @@ import { ensureAnalysis } from "./engine";
 import { generateHarmonyLanes } from "./harmonyGen";
 import { laneClip, MAX_TRACKS, type AppProject, type Lane } from "./model";
 
-export type UtaiteStep = 1 | 2 | 3 | 4 | 5;
-export const UTAITE_STEPS: { step: UtaiteStep; label: string }[] = [
-  { step: 1, label: "伴奏" },
-  { step: 2, label: "録音" },
-  { step: 3, label: "仕上げ" },
-  { step: 4, label: "動画" },
-  { step: 5, label: "投稿" },
-];
+/**
+ * 画面は圧縮済み: 簡易モードは3画面（歌う→見た目→投稿、仕上げは自動）、
+ * 詳細モードは4画面（歌う→仕上げ→動画→投稿）。伴奏と録音は1画面に統合。
+ * 旧形式（数値ステップ1..5）の保存データは normalizeUtaite で移行する。
+ */
+export type UtaiteStep = "sing" | "finish" | "video" | "post";
+export type UtaiteMode = "simple" | "detail";
+export const UTAITE_SCREENS: Record<UtaiteMode, { step: UtaiteStep; label: string }[]> = {
+  simple: [
+    { step: "sing", label: "歌う" },
+    { step: "video", label: "見た目" },
+    { step: "post", label: "投稿" },
+  ],
+  detail: [
+    { step: "sing", label: "歌う" },
+    { step: "finish", label: "仕上げ" },
+    { step: "video", label: "動画" },
+    { step: "post", label: "投稿" },
+  ],
+};
 
 export type VideoStyleId =
   | "character" | "waveform" | "tracks" | "karaoke" | "lyrics" | "jacket";
@@ -77,6 +89,10 @@ export interface UtaiteState {
   /** 字幕タイミングの手動ずらし（秒、+で遅らせる） */
   lyricOffsetSec: number;
   step: UtaiteStep;
+  /** 簡易（既定）/ 詳細。切替えても作業内容はそのまま引き継ぐ。 */
+  mode: UtaiteMode;
+  /** 詳細モードの音程補正の強さ 0..1（簡易では既定値のまま自動仕上げ）。 */
+  pitchCorrection: number;
   harmonyUpper: boolean;
   harmonyLower: boolean;
   /** 仕上げ実行済みか（ステップ表示の完了判定） */
@@ -100,7 +116,8 @@ export function defaultCharacter(): CharacterState {
 
 export function defaultUtaite(title = ""): UtaiteState {
   return {
-    title, lyrics: "", lyricOffsetSec: 0, step: 1,
+    title, lyrics: "", lyricOffsetSec: 0, step: "sing",
+    mode: "simple", pitchCorrection: FINISH_CORRECTION,
     harmonyUpper: true, harmonyLower: false,
     finished: false, finishSummary: "",
     videoStyle: "character", aspect: "9:16",
@@ -109,12 +126,23 @@ export function defaultUtaite(title = ""): UtaiteState {
   };
 }
 
-/** 旧プロジェクト（utaite無し）や欠けた項目を既定値で補う。 */
-export function normalizeUtaite(u: Partial<UtaiteState> | undefined | null, fallbackTitle = ""): UtaiteState {
+/** 旧プロジェクト（utaite無し）や欠けた項目を既定値で補う。旧数値ステップも移行する。 */
+export function normalizeUtaite(
+  u: (Partial<UtaiteState> & { step?: UtaiteStep | number }) | undefined | null,
+  fallbackTitle = "",
+): UtaiteState {
   const d = defaultUtaite(fallbackTitle);
   if (!u) return d;
+  const legacy: Record<number, UtaiteStep> = { 1: "sing", 2: "sing", 3: "finish", 4: "video", 5: "post" };
+  const step: UtaiteStep = typeof u.step === "number"
+    ? (legacy[u.step] ?? "sing")
+    : (u.step ?? d.step);
+  const mode: UtaiteMode = u.mode === "detail" ? "detail" : "simple";
   return {
-    ...d, ...u,
+    ...d, ...u, step, mode,
+    // 簡易モードに仕上げ画面は無い（自動仕上げ）。作業内容は失われない。
+    ...(mode === "simple" && step === "finish" ? { step: "video" as UtaiteStep } : {}),
+    pitchCorrection: Math.max(0, Math.min(1, u.pitchCorrection ?? d.pitchCorrection)),
     character: { ...defaultCharacter(), ...(u.character ?? {}) },
   };
 }
@@ -154,10 +182,14 @@ export function findVocalLane(project: AppProject): Lane | null {
  * 既存のハモリレーンは作り直す（再実行で増殖しない）。テイクは保持する。
  * 失敗時は例外を投げる（呼び出し側が理由を表示する）。
  */
-export function runFinish(project: AppProject, opts: { harmonyUpper: boolean; harmonyLower: boolean }): FinishResult {
+export function runFinish(
+  project: AppProject,
+  opts: { harmonyUpper: boolean; harmonyLower: boolean; correction?: number },
+): FinishResult {
+  const correction = Math.max(0, Math.min(1, opts.correction ?? FINISH_CORRECTION));
   const vocal = findVocalLane(project);
   if (!vocal || !laneClip(vocal)) {
-    throw new Error("歌唱トラックがありません。先に録音してください");
+    throw new Error("まだ歌が録れていません。先に録音してください");
   }
   const steps: string[] = [];
 
@@ -165,10 +197,10 @@ export function runFinish(project: AppProject, opts: { harmonyUpper: boolean; ha
   ensureAnalysis(laneClip(vocal)!, vocal);
   let tracks: Lane[] = project.tracks.map((t) =>
     t.id === vocal.id
-      ? { ...t, pitch: { ...t.pitch, enabled: true, bypass: false, correction: FINISH_CORRECTION, retuneSpeedMs: Math.max(t.pitch.retuneSpeedMs, 55) } }
+      ? { ...t, pitch: { ...t.pitch, enabled: true, bypass: false, correction, retuneSpeedMs: Math.max(t.pitch.retuneSpeedMs, 55) } }
       : t,
   );
-  steps.push(`ピッチ補正（弱め ${Math.round(FINISH_CORRECTION * 100)}%）`);
+  steps.push(correction <= 0.05 ? "音程補正なし" : `音程を整えました（${correction < 0.45 ? "弱め" : correction < 0.75 ? "標準" : "強め"}）`);
 
   // 2) ハモリ生成。既存ハモリは作り直し対象として外す。
   const hadHarmony = tracks.some((t) => t.role === "harmony");
@@ -183,20 +215,20 @@ export function runFinish(project: AppProject, opts: { harmonyUpper: boolean; ha
     const added = lanes.slice(0, Math.max(0, room));
     if (added.length) {
       tracks = [...tracks, ...added];
-      harmonyNote = `ハモリ${added.length}本（${opts.harmonyUpper ? "上" : ""}${opts.harmonyUpper && opts.harmonyLower ? "＋" : ""}${opts.harmonyLower ? "下" : ""}）`;
-      if (added.length < lanes.length) harmonyNote += ` ※トラック上限${MAX_TRACKS}本で${lanes.length - added.length}本省略`;
+      harmonyNote = `ハモリを付けました（${opts.harmonyUpper ? "上" : ""}${opts.harmonyUpper && opts.harmonyLower ? "＋" : ""}${opts.harmonyLower ? "下" : ""}）`;
+      if (added.length < lanes.length) harmonyNote += `（上限のため${lanes.length - added.length}本省略）`;
     } else {
-      harmonyNote = `ハモリはトラック上限（${MAX_TRACKS}本）のため省略`;
+      harmonyNote = "ハモリは上限のため省略しました";
     }
   } else if (hadHarmony) {
-    harmonyNote = "既存ハモリを外しました";
+    harmonyNote = "ハモリを外しました";
   }
   steps.push(harmonyNote);
 
   // 3) おまかせミックス（テイクは id で引き継ぐ）。
   const staged: AppProject = { ...project, tracks };
   const mixed = buildAutoMixProject(staged);
-  if (!mixed) throw new Error("音声のあるトラックがありません");
+  if (!mixed) throw new Error("音がありません。伴奏か歌を入れてください");
   const takesById = new Map(tracks.map((t) => [t.id, t.takes]));
   let nextTracks = (mixed.project.tracks as Lane[]).map((t) => ({
     ...t, takes: takesById.get(t.id) ?? t.takes ?? [],
@@ -204,10 +236,10 @@ export function runFinish(project: AppProject, opts: { harmonyUpper: boolean; ha
   // autoMix はボーカル補正を強めるので、仕上げの弱め既定へ戻す。
   nextTracks = nextTracks.map((t) =>
     t.id === vocal.id
-      ? { ...t, pitch: { ...t.pitch, enabled: true, bypass: false, correction: FINISH_CORRECTION } }
+      ? { ...t, pitch: { ...t.pitch, enabled: true, bypass: false, correction } }
       : t,
   );
-  steps.push("おまかせミックス");
+  steps.push("音量のバランスを整えました");
 
   // 4) マスター: -8.5 LUFS / TP -1.0（書き出し正規化の目標として保持）。
   const master = {
@@ -217,14 +249,14 @@ export function runFinish(project: AppProject, opts: { harmonyUpper: boolean; ha
     limiterCeilingDb: FINISH_CEILING_DBTP,
     glueEnabled: true,
   };
-  steps.push(`マスター ${FINISH_TARGET_LUFS} LUFS / TP ${FINISH_CEILING_DBTP.toFixed(1)}`);
+  steps.push("投稿向けの音量にしました");
 
   const next: AppProject = { ...staged, tracks: nextTracks, master, spaceBus: mixed.project.spaceBus };
   return {
     project: next,
     steps,
     vocalLaneId: vocal.id,
-    summary: `仕上げ完了: ${steps.join(" → ")}。試聴して、気になるところはスタジオで個別調整できます（Undoで仕上げ前に戻れます）`,
+    summary: `仕上げできました。${steps.join("、")}。`,
   };
 }
 

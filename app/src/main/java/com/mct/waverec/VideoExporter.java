@@ -496,6 +496,19 @@ public final class VideoExporter {
     static void drawFrame(Bitmap bitmap, float[] peaks, float progress, String title,
                           double elapsedSec, double totalSec, int width, int height,
                           Themes.Theme theme, boolean bgEffect) {
+        drawFrame(bitmap, peaks, progress, title, elapsedSec, totalSec,
+                width, height, theme, bgEffect, 0);
+    }
+
+    /**
+     * @param subtitleTopFrac 字幕ブロック上端（画面高比）。0で字幕なし。
+     *                        字幕があるときは波形パネルを上へ寄せて大きくし、
+     *                        時刻・フッターは字幕と重なるので省く。
+     */
+    static void drawFrame(Bitmap bitmap, float[] peaks, float progress, String title,
+                          double elapsedSec, double totalSec, int width, int height,
+                          Themes.Theme theme, boolean bgEffect,
+                          double subtitleTopFrac) {
         Canvas canvas = new Canvas(bitmap);
         float u = Math.min(width, height) / 1080f; // unit scale
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -528,24 +541,37 @@ public final class VideoExporter {
             paint.setColor(theme.text);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             paint.setTextAlign(Paint.Align.CENTER);
-            float textSize = 68f * u;
+            boolean portraitTitle = height > width * 1.2f;
+            float textSize = (portraitTitle ? 72f
+                    : subtitleTopFrac > 0 ? 60f : 68f) * u;
             paint.setTextSize(textSize);
-            float maxWidth = width * 0.86f;
+            float maxWidth = width * (portraitTitle ? 0.76f : 0.86f);
             java.util.List<String> lines = wrapText(paint, text, maxWidth, 2);
             float lineH = textSize * 1.25f;
-            float firstBaseline = height * 0.16f + (lines.size() == 1 ? lineH * 0.5f : 0f);
+            // 縦型は上部UI（12-15%）を避けて曲名を置く。
+            float firstBaseline = height * (portraitTitle ? 0.20f : 0.13f)
+                    + (lines.size() == 1 ? lineH * 0.5f : 0f);
+            float titleCx = width * (portraitTitle ? 0.45f : 0.5f);
             for (int i = 0; i < lines.size(); i++) {
-                canvas.drawText(lines.get(i), width / 2f, firstBaseline + i * lineH, paint);
+                canvas.drawText(lines.get(i), titleCx,
+                        firstBaseline + i * lineH, paint);
             }
         }
 
         // Waveform bars on the matte-black panel, as in the app.
-        float padX = width * 0.07f;
-        float innerW = width - padX * 2;
-        float midY = height * 0.52f;
-        float maxBarH = height * 0.30f;
-        RectF panelRect = new RectF(padX - 34f * u,
-                midY - maxBarH / 2f - 44f * u, width - padX + 34f * u,
+        // 分析: 波形の動く高さは画面高10-18%に抑える脇役。縦型は
+        // 右ボタン列を避け幅76%・中心45%、字幕の上へ置く。
+        boolean hasSubtitle = subtitleTopFrac > 0;
+        boolean portrait = height > width * 1.2f;
+        float panelW = width * (portrait ? 0.76f : 0.88f);
+        float centerX = width * (portrait ? 0.45f : 0.5f);
+        float padX = centerX - panelW / 2f + 34f * u;
+        float innerW = panelW - 68f * u;
+        float midY = height * (hasSubtitle
+                ? (portrait ? 0.40f : 0.44f) : 0.52f);
+        float maxBarH = height * (portrait ? 0.13f : 0.17f);
+        RectF panelRect = new RectF(centerX - panelW / 2f,
+                midY - maxBarH / 2f - 44f * u, centerX + panelW / 2f,
                 midY + maxBarH / 2f + 44f * u);
         // Soft shadow under the panel, then the matte chassis.
         paint.setColor(Color.argb(theme.dark ? 110 : 44, 0, 0, 0));
@@ -555,20 +581,26 @@ public final class VideoExporter {
         Material.drawPanel(canvas, panelRect, 8f * u, theme, 3f * u);
         // Bar light falloff (narrow, as in the app).
         Shader playedShader = new LinearGradient(0, midY - maxBarH / 2f, 0,
-                midY + maxBarH / 2f, Material.shift(theme.panelAccent, 0.045f),
-                Material.shift(theme.panelAccent, -0.035f),
+                midY + maxBarH / 2f, Material.shift(theme.panelAccent, 0.16f),
+                Material.shift(theme.panelAccent, 0.02f),
                 Shader.TileMode.CLAMP);
         Shader unplayedShader = new LinearGradient(0, midY - maxBarH / 2f, 0,
-                midY + maxBarH / 2f, Color.argb(185, 255, 255, 255),
-                Color.argb(82, 255, 255, 255), Shader.TileMode.CLAMP);
+                midY + maxBarH / 2f, Color.argb(225, 255, 255, 255),
+                Color.argb(130, 255, 255, 255), Shader.TileMode.CLAMP);
         int n = peaks.length;
+        // 小さいピークでも波形として読めるよう最大値で正規化する。
+        float peakMax = 0;
+        for (float v : peaks) peakMax = Math.max(peakMax, v);
+        float peakScale = peakMax > 0.05f
+                ? Math.min(3f, 0.95f / peakMax) : 1f;
         float slot = innerW / n;
-        float barW = Math.max(4f, slot * 0.6f);
+        float barW = Math.max(4f, slot * 0.72f);
         RectF rect = new RectF();
         for (int i = 0; i < n; i++) {
             float frac = (i + 0.5f) / n;
             paint.setShader(frac <= progress ? playedShader : unplayedShader);
-            float barH = Math.max(10f * u, peaks[i] * maxBarH);
+            float barH = Math.max(10f * u,
+                    Math.min(1f, peaks[i] * peakScale) * maxBarH);
             float x = padX + slot * i + (slot - barW) / 2f;
             rect.set(x, midY - barH / 2f, x + barW, midY + barH / 2f);
             canvas.drawRect(rect, paint);
@@ -586,18 +618,23 @@ public final class VideoExporter {
                 headX, midY + maxBarH / 2f + 18f * u, paint);
         canvas.drawCircle(headX, midY - maxBarH / 2f - 18f * u, 11f * u, paint);
 
-        // Time + progress bar.
+        // Time + progress bar. 字幕ありでは時刻を省き、進捗は最下部へ。
         paint.setTypeface(Typeface.DEFAULT);
         paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(theme.text);
-        paint.setTextSize(46f * u);
-        String time = WaveMath.formatTime(elapsedSec) + " / " + WaveMath.formatTime(totalSec);
-        canvas.drawText(time, width / 2f, height * 0.74f, paint);
+        if (!hasSubtitle) {
+            paint.setColor(theme.text);
+            paint.setTextSize(46f * u);
+            String time = WaveMath.formatTime(elapsedSec) + " / "
+                    + WaveMath.formatTime(totalSec);
+            canvas.drawText(time, width / 2f, height * 0.74f, paint);
+        }
 
+        // 縦型の進行バーはプラットフォーム表示と重なるので出さない。
+        if (hasSubtitle && portrait) return;
         float pillW = width * 0.6f;
         float pillH = 12f * u;
         float pillX = (width - pillW) / 2f;
-        float pillY = height * 0.78f;
+        float pillY = height * (hasSubtitle ? 0.94f : 0.78f);
         // Inset groove + gradient fill.
         paint.setShader(new LinearGradient(0, pillY, 0, pillY + pillH,
                 Material.shift(theme.pale, -0.045f),
@@ -612,10 +649,12 @@ public final class VideoExporter {
         canvas.drawRect(rect, paint);
         paint.setShader(null);
 
-        // Footer.
-        paint.setColor(theme.muted);
-        paint.setTextSize(34f * u);
-        canvas.drawText("utAIte WR-25", width / 2f, height * 0.94f, paint);
+        // Footer（字幕ありでは字幕が主役なので省く）。
+        if (!hasSubtitle) {
+            paint.setColor(theme.muted);
+            paint.setTextSize(34f * u);
+            canvas.drawText("utAIte WR-25", width / 2f, height * 0.94f, paint);
+        }
     }
 
 
@@ -629,6 +668,16 @@ public final class VideoExporter {
                                 double playheadSec, double elapsedSec,
                                 double totalSec, String title,
                                 int width, int height, Themes.Theme theme) {
+        drawTracksFrame(bitmap, lanes, playheadSec, elapsedSec, totalSec,
+                title, width, height, theme, 0);
+    }
+
+    /** @param subtitleTopFrac 字幕ブロック上端（画面高比）。0で字幕なし。 */
+    static void drawTracksFrame(Bitmap bitmap, java.util.List<Lane> lanes,
+                                double playheadSec, double elapsedSec,
+                                double totalSec, String title,
+                                int width, int height, Themes.Theme theme,
+                                double subtitleTopFrac) {
         Canvas canvas = new Canvas(bitmap);
         float u = Math.min(width, height) / 1080f;
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -641,20 +690,30 @@ public final class VideoExporter {
         canvas.drawRect(0, 0, width, height, paint);
         paint.setShader(null);
 
+        boolean portrait = height > width * 1.2f;
         String text = title == null ? "" : title.trim();
         if (!text.isEmpty()) {
             paint.setColor(theme.text);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(64f * u);
-            java.util.List<String> lines = wrapText(paint, text, width * 0.86f, 1);
-            canvas.drawText(lines.get(0), width / 2f, height * 0.10f, paint);
+            paint.setTextSize((portrait ? 72f : 64f) * u);
+            java.util.List<String> lines = wrapText(paint, text,
+                    width * (portrait ? 0.76f : 0.86f), 1);
+            canvas.drawText(lines.get(0),
+                    width * (portrait ? 0.45f : 0.5f),
+                    height * (portrait ? 0.195f : 0.10f), paint);
         }
 
-        float padX = width * 0.05f;
-        float panelTop = height * 0.16f;
-        float panelBottom = height * 0.84f;
-        RectF panelRect = new RectF(padX, panelTop, width - padX, panelBottom);
+        boolean hasSubtitle = subtitleTopFrac > 0;
+        // 縦型はレーン領域を画面高21-55%・右16%を空ける（安全領域）。
+        float panelLeft = width * 0.04f;
+        float panelRight = width * (portrait ? 0.84f : 0.96f);
+        float panelTop = height * (portrait ? 0.215f : 0.14f);
+        float panelBottom = hasSubtitle
+                ? height * (float) subtitleTopFrac - 24f * u
+                : height * 0.84f;
+        RectF panelRect = new RectF(panelLeft, panelTop,
+                panelRight, panelBottom);
         paint.setColor(Color.argb(theme.dark ? 110 : 44, 0, 0, 0));
         RectF shadowRect = new RectF(panelRect);
         shadowRect.offset(0, 10f * u);
@@ -724,14 +783,15 @@ public final class VideoExporter {
             }
             // Lane name silk, lit when sounding.
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-            paint.setTextSize(30f * u);
+            // レーン名はパート名として読める大きさ（分析: 36-48px相当）。
+            paint.setTextSize(40f * u);
             paint.setTextAlign(Paint.Align.LEFT);
             paint.setColor(sounding ? theme.panelAccent
                     : Color.argb(200, 255, 255, 255));
             String name = lane.name == null ? "" : lane.name;
             if (!name.isEmpty()) {
                 canvas.drawText(name, innerLeft + 8f * u,
-                        laneTop + 38f * u, paint);
+                        laneTop + 46f * u, paint);
             }
         }
         canvas.restore();
@@ -747,16 +807,19 @@ public final class VideoExporter {
                 panelBottom - 16f * u, paint);
         canvas.drawCircle(headX, panelTop + 16f * u, 11f * u, paint);
 
-        paint.setTypeface(Typeface.DEFAULT);
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setColor(theme.text);
-        paint.setTextSize(46f * u);
-        canvas.drawText(WaveMath.formatTime(elapsedSec) + " / "
-                + WaveMath.formatTime(totalSec), width / 2f, height * 0.905f,
-                paint);
-        paint.setColor(theme.muted);
-        paint.setTextSize(34f * u);
-        canvas.drawText("utAIte WR-25", width / 2f, height * 0.955f, paint);
+        if (!hasSubtitle) {
+            paint.setTypeface(Typeface.DEFAULT);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(theme.text);
+            paint.setTextSize(46f * u);
+            canvas.drawText(WaveMath.formatTime(elapsedSec) + " / "
+                    + WaveMath.formatTime(totalSec), width / 2f,
+                    height * 0.905f, paint);
+            paint.setColor(theme.muted);
+            paint.setTextSize(34f * u);
+            canvas.drawText("utAIte WR-25", width / 2f, height * 0.955f,
+                    paint);
+        }
     }
 
     private static java.util.List<String> wrapText(Paint paint, String text,

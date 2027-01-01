@@ -77,6 +77,8 @@ public final class ProjectStore {
         public String flowBgMode = "theme";
         public String flowBgImageFile = "";
         public double flowSubtitleOffsetSec = 0;
+        public boolean flowSimpleMode = true;
+        public double flowPitchStrength = 0.45;
         public boolean flowCharacterOn = true;
         public String flowCharacterFile = "";
         public final List<String> flowMouthFiles = new ArrayList<>();
@@ -221,6 +223,8 @@ public final class ProjectStore {
         field(sb, "flowBgMode", d.flowBgMode, false);
         field(sb, "flowBgImageFile", d.flowBgImageFile, false);
         field(sb, "flowSubtitleOffsetSec", d.flowSubtitleOffsetSec, false);
+        field(sb, "flowSimpleMode", d.flowSimpleMode, false);
+        field(sb, "flowPitchStrength", d.flowPitchStrength, false);
         field(sb, "flowCharacterOn", d.flowCharacterOn, false);
         field(sb, "flowCharacterFile", d.flowCharacterFile, false);
         sb.append(",\n  \"flowMouthFiles\": [");
@@ -403,6 +407,9 @@ public final class ProjectStore {
         d.flowCharacterOutline = bool(m, "flowCharacterOutline", false);
         d.flowLipSyncOn = bool(m, "flowLipSyncOn", true);
         d.flowSwayOn = bool(m, "flowSwayOn", true);
+        d.flowSimpleMode = bool(m, "flowSimpleMode", true);
+        d.flowPitchStrength = clampDbl(
+                dbl(m, "flowPitchStrength", 0.45), 0, 1);
         Object tracks = m.get("tracks");
         if (tracks instanceof List) {
             for (Object o : (List<?>) tracks) {

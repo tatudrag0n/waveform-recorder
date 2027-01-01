@@ -1,21 +1,22 @@
 /**
- * 歌ってみた一気通貫フロー画面（伴奏→録音→仕上げ→動画→投稿）。
- * スタジオの上に全画面で重なる。1画面・ページスクロールなし
- * （左カラム内部のみスクロール可）。状態は AppProject.utaite に保存され、
- * 自動保存で途中から再開できる。
+ * 歌ってみたフロー画面。圧縮済み構成:
+ * - 簡易モード（既定）3画面: 歌う（伴奏＋録音）→ 見た目（仕上げ自動）→ 投稿
+ * - 詳細モード 4画面: 歌う → 仕上げ → 動画 → 投稿（全調整あり）
+ * 主要操作は1画面に1つを原則とし、選択はプレビュー・色見本で選ぶ。
+ * 状態は AppProject.utaite に保存され、モード切替でも作業は失われない。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { pickFile } from "../app/files";
 import { fmtTime, laneClip, type AppProject } from "../app/model";
 import {
-  buildPostText, findVocalLane, UTAITE_STEPS, VIDEO_STYLES, VIDEO_THEMES,
-  type CharacterMask, type CharacterPosition, type UtaiteState, type UtaiteStep,
+  ASPECT_DIMS, buildPostText, findVocalLane, UTAITE_SCREENS, VIDEO_STYLES, VIDEO_THEMES,
+  type CharacterMask, type CharacterPosition, type UtaiteMode, type UtaiteState, type UtaiteStep,
   type VideoAspect, type VideoStyleId,
 } from "../app/utaite";
 import {
   drawVideoFrame, loadVideoImages, prepareVideoScene, type VideoImages,
 } from "../app/video";
-import { Group, Key, Slider, Toggle } from "./ui";
+import { Key, Slider, Toggle } from "./ui";
 
 /** 画像ファイルを縮小して data URL 化（立ち絵は透過保持のためPNG、背景はJPEG）。 */
 async function fileToDataUrl(file: File, maxSize: number, keepAlpha: boolean): Promise<string> {
@@ -52,11 +53,13 @@ export interface UtaitePanelProps {
   status: string;
   thumbnailUrl: string | null;
   onImportAccompaniment: (file: File) => void;
+  onLoadDemo: () => void;
   onTogglePlay: () => void;
   onToggleRecord: () => void;
   onFinish: () => void;
   onUndo: () => void;
   onAdoptTake: (laneId: string, takeId: string) => void;
+  onVocalVolume: (db: number) => void;
   onExportVideo: () => void;
   onMakeThumbnail: () => void;
   onSaveThumbnail: () => void;
@@ -64,18 +67,31 @@ export interface UtaitePanelProps {
   notify: (msg: string) => void;
 }
 
+const AUDIO_ACCEPT = "audio/*,.wav,.mp3,.m4a,.flac,.ogg";
+const CORRECTION_CHOICES: { label: string; value: number }[] = [
+  { label: "なし", value: 0 },
+  { label: "弱め", value: 0.5 },
+  { label: "標準", value: 0.7 },
+  { label: "強め", value: 0.9 },
+];
+
 export function UtaitePanel(props: UtaitePanelProps) {
   const { project, state } = props;
-  const step = state.step;
+  const detail = state.mode === "detail";
+  const screens = UTAITE_SCREENS[state.mode];
+  const step: UtaiteStep = screens.some((s) => s.step === state.step) ? state.step : "video";
+  const stepIndex = screens.findIndex((s) => s.step === step);
   const setStep = (s: UtaiteStep) => props.onState({ step: s });
+  const setMode = (mode: UtaiteMode) =>
+    props.onState({ mode, step: mode === "simple" && step === "finish" ? "video" : step });
+
   const vocal = findVocalLane(project);
   const accompaniment = project.tracks.filter((t) => t.role !== "vocal" && laneClip(t));
   const done: Record<UtaiteStep, boolean> = {
-    1: accompaniment.length > 0,
-    2: !!vocal,
-    3: state.finished,
-    4: false,
-    5: false,
+    sing: !!vocal,
+    finish: state.finished,
+    video: false,
+    post: false,
   };
 
   const [images, setImages] = useState<VideoImages>({ bg: null, character: null, mouthHalf: null, mouthOpen: null });
@@ -102,18 +118,18 @@ export function UtaitePanel(props: UtaitePanelProps) {
   }, [scene.cues]);
   useEffect(() => { if (props.playing) setPreviewT(props.playhead); }, [props.playing, props.playhead]);
   const previewRef = useRef<HTMLCanvasElement>(null);
-  const [pw, ph] = state.aspect === "9:16" ? [360, 640] : state.aspect === "1:1" ? [520, 520] : [640, 360];
+  const [pw, ph] = ASPECT_DIMS[state.aspect];
   useEffect(() => {
     const canvas = previewRef.current;
-    if (!canvas || step < 4) return;
+    if (!canvas || step !== "video") return;
     const g = canvas.getContext("2d")!;
     drawVideoFrame(g, pw, ph, Math.min(previewT, scene.duration), scene, state, images);
   }, [previewRef, pw, ph, previewT, scene, state, images, step]);
 
-  // スタイル見比べ用ミニプレビュー
+  // スタイル見比べ用ミニプレビュー（カード自体を押して選ぶ）
   const miniRefs = useRef(new Map<VideoStyleId, HTMLCanvasElement>());
   useEffect(() => {
-    if (step !== 4) return;
+    if (step !== "video") return;
     const t = scene.cues[0] ? scene.cues[0].start + 0.6 : scene.duration * 0.35;
     for (const s of VIDEO_STYLES) {
       const canvas = miniRefs.current.get(s.id);
@@ -124,13 +140,25 @@ export function UtaitePanel(props: UtaitePanelProps) {
     }
   }, [step, scene, state, images]);
 
+  // サムネイルは投稿画面で自動生成（見た目が変わったら作り直す）
   useEffect(() => {
-    if (step === 5 && !props.thumbnailUrl) props.onMakeThumbnail();
+    if (step === "post") props.onMakeThumbnail();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step]);
+  }, [step, state.videoStyle, state.aspect, state.title, state.bgThemeName,
+      state.bgImageDataUrl, state.character.imageDataUrl]);
 
   const [postText, setPostText] = useState(() => buildPostText(state.title));
-  useEffect(() => { setPostText(buildPostText(state.title)); }, [state.title]);
+  const postEditedRef = useRef(false);
+  useEffect(() => {
+    if (!postEditedRef.current) setPostText(buildPostText(state.title));
+  }, [state.title]);
+
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [videoTab, setVideoTab] = useState<"style" | "bg" | "character">("style");
+  const [dismissedAlert, setDismissedAlert] = useState("");
+  const alert = !props.busy && props.status && props.status !== dismissedAlert &&
+    /マイク|できません|失敗|読み込め|ありません|上限|許可/.test(props.status)
+    ? props.status : null;
 
   const ch = state.character;
   const patchCharacter = (patch: Partial<UtaiteState["character"]>) =>
@@ -144,22 +172,56 @@ export function UtaitePanel(props: UtaitePanelProps) {
       else if (kind === "character") patchCharacter({ imageDataUrl: dataUrl });
       else if (kind === "mouthHalf") patchCharacter({ mouthHalfDataUrl: dataUrl });
       else patchCharacter({ mouthOpenDataUrl: dataUrl });
-      props.notify("画像を設定しました（プロジェクトに保存されます）");
+      props.notify("画像を設定しました");
     } catch {
-      props.notify("画像を読み込めませんでした");
+      props.notify("画像を読み込めませんでした。別の画像を選んでください");
     }
   };
+  const pickAccompaniment = () =>
+    void pickFile(AUDIO_ACCEPT).then((f) => f && props.onImportAccompaniment(f));
 
   const dis = !!props.busy;
-  const miniDims: [number, number] = state.aspect === "9:16" ? [144, 256]
-    : state.aspect === "1:1" ? [192, 192] : [256, 144];
+  const miniDims: [number, number] = [Math.round(pw / 2.5), Math.round(ph / 2.5)];
+  const lyricLines = state.lyrics.split(/\r?\n/).filter((l) => l.trim()).length;
+  const isPreviewStep = step === "video" || step === "post";
+
+  const goNext = () => {
+    const next = screens[stepIndex + 1];
+    if (!next) { props.onClose(); return; }
+    // 簡易モード: 歌う→見た目の間に仕上げを自動実行する
+    if (!detail && step === "sing" && vocal && !state.finished) props.onFinish();
+    setStep(next.step);
+  };
+  const nextLabel = (() => {
+    if (step === "post") return "完了（スタジオへ戻る）";
+    const next = screens[stepIndex + 1];
+    if (step === "sing" && !vocal) return `録音せず次へ：${next.label} →`;
+    if (step === "finish" && !state.finished) return `仕上げず次へ：${next.label} →`;
+    return `次へ：${next.label} →`;
+  })();
+  const nextReady = (step === "sing" && !!vocal) || (step === "finish" && state.finished) || step === "video";
+
+  const styleGrid = (
+    <div className="style-grid" role="radiogroup" aria-label="動画スタイル">
+      {VIDEO_STYLES.map((s) => (
+        <button key={s.id} role="radio" aria-checked={state.videoStyle === s.id}
+          className={`style-card ${state.videoStyle === s.id ? "sel" : ""}`}
+          onClick={() => props.onState({ videoStyle: s.id })}
+          title={s.note}>
+          <canvas width={miniDims[0]} height={miniDims[1]}
+            ref={(el) => { if (el) miniRefs.current.set(s.id, el); }} />
+          <span>{state.videoStyle === s.id ? "✓ " : ""}{s.label}</span>
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div className="utaite-screen">
       <header className="utaite-head">
         <div className="utaite-title">歌ってみたを作る</div>
         <nav className="utaite-steps" aria-label="進捗ステップ">
-          {UTAITE_STEPS.map(({ step: s, label }, i) => (
+          {screens.map(({ step: s, label }, i) => (
             <span key={s} className="utaite-step-wrap">
               {i > 0 && <span className="utaite-step-arrow">→</span>}
               <button
@@ -167,325 +229,405 @@ export function UtaitePanel(props: UtaitePanelProps) {
                 onClick={() => setStep(s)}
                 aria-current={step === s ? "step" : undefined}
               >
-                {done[s] && step !== s ? "✓ " : `${s}. `}{label}
+                {done[s] && step !== s ? "✓ " : `${i + 1}. `}{label}
               </button>
             </span>
           ))}
         </nav>
         <span style={{ flex: 1 }} />
+        <div className="mode-switch" role="radiogroup" aria-label="モード">
+          {(["simple", "detail"] as UtaiteMode[]).map((m) => (
+            <button key={m} role="radio" aria-checked={state.mode === m}
+              className={state.mode === m ? "sel" : ""}
+              onClick={() => setMode(m)}>
+              {m === "simple" ? "簡易" : "詳細"}
+            </button>
+          ))}
+        </div>
         <Key onClick={props.onClose}>スタジオへ戻る</Key>
       </header>
 
-      <div className="utaite-body">
-        <div className="utaite-main">
-          {step === 1 && (
-            <>
-              <Group title="曲名（任意）">
-                <input className="full" value={state.title} placeholder="例: 夜に駆ける"
-                  aria-label="曲名"
-                  onChange={(e) => props.onState({ title: e.target.value })} />
-                <p className="note">動画のタイトル・サムネイル・投稿文に使われます。空欄でも進めます。</p>
-              </Group>
-              <Group title="伴奏を取り込む">
-                <div className="drop-zone"
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const file = e.dataTransfer.files[0];
-                    if (file) props.onImportAccompaniment(file);
-                  }}>
-                  伴奏ファイルをここにドロップ
-                </div>
-                <div className="btn-row" style={{ marginTop: 8 }}>
-                  <Key variant="primary" onClick={() =>
-                    void pickFile("audio/*,.wav,.mp3,.m4a,.flac,.ogg").then((f) => f && props.onImportAccompaniment(f))}>
-                    ファイルを選ぶ
-                  </Key>
-                </div>
-                {accompaniment.length > 0 ? (
-                  <p className="note" style={{ marginTop: 8 }}>
-                    取り込み済み: {accompaniment.map((t) => t.name).join(" / ")}（{fmtTime(props.duration)}）
-                  </p>
-                ) : (
-                  <p className="note" style={{ marginTop: 8 }}>
-                    カラオケ音源や伴奏WAV/MP3を入れてください。伴奏なしでアカペラ録音もできます。
-                  </p>
-                )}
-              </Group>
-            </>
-          )}
-
-          {step === 2 && (
-            <>
-              <Group title="歌詞（貼り付けると字幕になります）">
-                <textarea className="lyrics-box" value={state.lyrics}
-                  placeholder={"1行に1フレーズで歌詞を貼ってください\n字幕のタイミングは歌唱から自動推定します"}
-                  aria-label="歌詞"
-                  onChange={(e) => props.onState({ lyrics: e.target.value })} />
-              </Group>
-              <Group title="録音">
-                <div className="btn-row">
-                  <Key variant={props.recording ? "rec-on" : "rec"} onClick={props.onToggleRecord}>
-                    {props.recording ? "● 録音停止" : "● 録音開始（カウントイン付き）"}
-                  </Key>
-                  <Key variant="primary" onClick={props.onTogglePlay}>
-                    {props.playing ? "⏸ 一時停止" : "▶ 試聴"}
-                  </Key>
-                  {props.countBeat > 0 && <span className="countin-num">{props.countBeat}</span>}
-                </div>
-                <p className="note" style={{ marginTop: 6 }}>
-                  {vocal
-                    ? `歌唱トラック「${vocal.name}」に録音済みです。録り直すと新しいテイクが溜まります。`
-                    : "伴奏を聴きながら歌ってください。ヘッドホン推奨です。"}
-                </p>
-                {vocal && vocal.takes.length > 0 && (
-                  <div style={{ marginTop: 6 }}>
-                    <span className="silk">テイク（{vocal.takes.length}）</span>
-                    {vocal.takes.map((t) => (
-                      <div className="take-row" key={t.id}>
-                        <span className="nm">{t.name}（{fmtTime(t.channels[0].length / t.sampleRate)}）</span>
-                        <Key small onClick={() => props.onAdoptTake(vocal.id, t.id)}>このテイクを使う</Key>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </Group>
-            </>
-          )}
-
-          {step === 3 && (
-            <>
-              <Group title="ワンタップ仕上げ">
-                <p className="note">
-                  ピッチ補正（弱め）→ ハモリ生成 → おまかせミックス → マスター
-                  （-8.5 LUFS / TP -1.0）まで自動で実行します。仕上げ後は試聴できます。
-                  個別調整はスタジオ画面で、仕上げ全体はUndoで戻せます。
-                </p>
-                <div style={{ marginTop: 8 }}>
-                  <Toggle label="上ハモリを付ける" on={state.harmonyUpper}
-                    onChange={(on) => props.onState({ harmonyUpper: on })} />
-                  <Toggle label="下ハモリを付ける" on={state.harmonyLower}
-                    onChange={(on) => props.onState({ harmonyLower: on })} />
-                </div>
-                <div className="btn-row" style={{ marginTop: 10 }}>
-                  <Key variant="primary" disabled={dis || !vocal} onClick={props.onFinish}>
-                    ✨ 仕上げ
-                  </Key>
-                  <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 一時停止" : "▶ 試聴"}</Key>
-                  <Key onClick={props.onUndo} title="仕上げ前に戻す">↩ Undo</Key>
-                </div>
-                {!vocal && <p className="warn" style={{ marginTop: 8 }}>先に録音ステップで歌を録ってください。</p>}
-                {state.finishSummary && (
-                  <p className="note" style={{ marginTop: 8 }}>{state.finishSummary}</p>
-                )}
-              </Group>
-            </>
-          )}
-
-          {step === 4 && (
-            <>
-              <Group title="動画スタイル（見比べて選ぶ）">
-                <div className="style-grid">
-                  {VIDEO_STYLES.map((s) => (
-                    <button key={s.id}
-                      className={`style-card ${state.videoStyle === s.id ? "sel" : ""}`}
-                      onClick={() => props.onState({ videoStyle: s.id })}
-                      title={s.note}>
-                      <canvas width={miniDims[0]} height={miniDims[1]}
-                        ref={(el) => { if (el) miniRefs.current.set(s.id, el); }} />
-                      <span>{s.label}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="btn-row" style={{ marginTop: 8 }}>
-                  {(["9:16", "1:1", "16:9"] as VideoAspect[]).map((a) => (
-                    <Key key={a} small variant={state.aspect === a ? "accent-on" : ""}
-                      onClick={() => props.onState({ aspect: a })}>
-                      {a === "9:16" ? "縦 9:16" : a === "1:1" ? "正方形 1:1" : "横 16:9"}
-                    </Key>
-                  ))}
-                </div>
-              </Group>
-
-              <Group title="背景">
-                <div className="btn-row">
-                  {VIDEO_THEMES.map((t) => (
-                    <button key={t.name}
-                      className={`theme-chip ${state.bgThemeName === t.name ? "sel" : ""}`}
-                      style={{ background: t.bg, color: t.text, padding: "5px 8px" }}
-                      onClick={() => props.onState({ bgThemeName: t.name })}>
-                      {t.name}
-                    </button>
-                  ))}
-                </div>
-                <div className="btn-row" style={{ marginTop: 8 }}>
-                  <Key small onClick={() => void pickImage("bg")}>背景画像を選ぶ</Key>
-                  {state.bgImageDataUrl && (
-                    <Key small onClick={() => props.onState({ bgImageDataUrl: null })}>背景画像を外す</Key>
-                  )}
-                </div>
-              </Group>
-
-              <Group title="立ち絵">
-                <div className="btn-row">
-                  <Key small variant="primary" onClick={() => void pickImage("character")}>
-                    {ch.imageDataUrl ? "立ち絵を替える" : "立ち絵を選ぶ（透過PNG推奨）"}
-                  </Key>
-                  {ch.imageDataUrl && (
-                    <Key small onClick={() => patchCharacter({
-                      imageDataUrl: null, mouthHalfDataUrl: null, mouthOpenDataUrl: null,
-                    })}>立ち絵なしにする</Key>
-                  )}
-                </div>
-                {ch.imageDataUrl && (
-                  <>
-                    <div className="btn-row" style={{ marginTop: 8 }}>
-                      <Key small onClick={() => void pickImage("mouthHalf")}>
-                        口パク差分・半開き{ch.mouthHalfDataUrl ? "（設定済み）" : ""}
-                      </Key>
-                      <Key small onClick={() => void pickImage("mouthOpen")}>
-                        口パク差分・全開{ch.mouthOpenDataUrl ? "（設定済み）" : ""}
-                      </Key>
-                    </div>
-                    <p className="note">差分が無くても、歌唱音量に連動した微振動・拡縮で口パク風に動きます。</p>
-                    <div className="btn-row" style={{ marginTop: 6 }}>
-                      <span className="silk">マスク</span>
-                      {([["none", "なし（透過）"], ["circle", "円形"], ["rect", "矩形"]] as [CharacterMask, string][])
-                        .map(([m, label]) => (
-                          <Key key={m} small variant={ch.mask === m ? "accent-on" : ""}
-                            onClick={() => patchCharacter({ mask: m })}>{label}</Key>
-                        ))}
-                    </div>
-                    <div className="btn-row" style={{ marginTop: 6 }}>
-                      <span className="silk">位置</span>
-                      {([["center", "中央"], ["left", "左"], ["right", "右"], ["bottom", "下寄せ"]] as [CharacterPosition, string][])
-                        .map(([p, label]) => (
-                          <Key key={p} small variant={ch.position === p ? "accent-on" : ""}
-                            onClick={() => patchCharacter({ position: p })}>{label}</Key>
-                        ))}
-                    </div>
-                    <Slider label="大きさ" value={ch.scale} min={0.3} max={1.1} step={0.01}
-                      format={(v) => `${Math.round(v * 100)}%`}
-                      onChange={(v) => patchCharacter({ scale: v })} />
-                    <div className="toggle-grid">
-                      <Toggle label="影" on={ch.shadow} onChange={(on) => patchCharacter({ shadow: on })} />
-                      <Toggle label="縁取り" on={ch.outline} onChange={(on) => patchCharacter({ outline: on })} />
-                      <Toggle label="口パク（音量連動）" on={ch.lipSync} onChange={(on) => patchCharacter({ lipSync: on })} />
-                      <Toggle label="揺れ（ビート連動）" on={ch.sway} onChange={(on) => patchCharacter({ sway: on })} />
-                    </div>
-                  </>
-                )}
-              </Group>
-
-            </>
-          )}
-
-          {step === 5 && (
-            <>
-              <Group title="投稿文（コピーして使う）">
-                <textarea className="lyrics-box post-box" value={postText} aria-label="投稿文"
-                  onChange={(e) => setPostText(e.target.value)} />
-                <div className="btn-row" style={{ marginTop: 8 }}>
-                  <Key variant="primary" onClick={() => {
-                    void navigator.clipboard.writeText(postText)
-                      .then(() => props.notify("投稿文をコピーしました"))
-                      .catch(() => props.notify("コピーできませんでした。手動で選択してください"));
-                  }}>投稿文をコピー</Key>
-                  <Key onClick={() => setPostText(buildPostText(state.title))}>雛形に戻す</Key>
-                </div>
-              </Group>
-              <Group title="セットで保存">
-                <div className="btn-row">
-                  <Key variant="primary" disabled={dis} onClick={() => props.onSavePostSet(postText)}>
-                    動画＋サムネ＋投稿文をzip保存
-                  </Key>
-                  <Key disabled={dis} onClick={props.onSaveThumbnail}>サムネイルだけ保存</Key>
-                  <Key disabled={dis} onClick={props.onExportVideo}>動画だけ書き出す</Key>
-                </div>
-                <p className="note" style={{ marginTop: 6 }}>
-                  直接投稿はしません。保存した動画とサムネイル、コピーした投稿文を
-                  投稿先に貼ってください。動画書き出しは実時間レンダリングです。
-                </p>
-              </Group>
-            </>
-          )}
+      {alert && (
+        <div className="utaite-alert" role="alert">
+          <span>{alert}</span>
+          <button aria-label="閉じる" onClick={() => setDismissedAlert(alert)}>×</button>
         </div>
+      )}
 
-        <aside className="utaite-side">
-          {step < 4 && (
-            <div className="utaite-summary">
-              <span className="silk">現在のプロジェクト</span>
-              <p className="note" style={{ marginTop: 6 }}>
-                曲名: {state.title.trim() || "（未入力）"}<br />
-                伴奏: {accompaniment.length ? accompaniment.map((t) => t.name).join(" / ") : "なし"}<br />
-                歌唱: {vocal ? `${vocal.name}（テイク${vocal.takes.length}）` : "未録音"}<br />
-                長さ: {fmtTime(props.duration)} / BPM {project.bpm}<br />
-                仕上げ: {state.finished ? "完了" : "未実行"}
-              </p>
-              <p className="note" style={{ marginTop: 8 }}>
-                途中でも自動保存されます。スタジオへ戻って個別調整しても、
-                「歌ってみたを作る」から続きを再開できます。
-              </p>
-              <div className="btn-row" style={{ marginTop: 10 }}>
-                <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 一時停止" : "▶ 試聴"}</Key>
-              </div>
-            </div>
-          )}
-          {step >= 4 && (
-            <div className="utaite-preview-wrap">
-              <span className="silk">{step === 4 ? "プレビュー" : "サムネイル（スタイル連動）"}</span>
-              {step === 4 ? (
+      <div className={`utaite-body ${isPreviewStep ? "step-video" : ""}`}>
+        <div className="utaite-main">
+          {step === "sing" && (
+            <div className="utaite-column">
+              <h2 className="utaite-heading">伴奏を入れて、歌おう</h2>
+
+              {accompaniment.length === 0 ? (
                 <>
-                  <canvas ref={previewRef} width={pw} height={ph} className="utaite-preview" />
-                  <Slider label="時刻" value={Math.min(previewT, scene.duration)}
-                    min={0} max={Math.max(0.1, scene.duration)} step={0.05}
-                    format={(v) => fmtTime(v)}
-                    onChange={(v) => setPreviewT(v)} />
+                  <button className="drop-zone" onClick={pickAccompaniment}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const file = e.dataTransfer.files[0];
+                      if (file) props.onImportAccompaniment(file);
+                    }}>
+                    <span className="drop-main">♪ 伴奏を選ぶ</span>
+                    <span className="drop-sub">ここにドロップしてもOK（MP3・WAV・M4A）／伴奏なしでも録音できます</span>
+                  </button>
                   <div className="btn-row">
-                    <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 一時停止" : "▶ 再生して確認"}</Key>
-                    <Key variant="primary" disabled={dis} onClick={props.onExportVideo}>
-                      動画を書き出す
-                    </Key>
+                    <Key onClick={props.onLoadDemo}>デモ曲で試してみる（歓喜の歌）</Key>
                   </div>
-                  <Slider label="字幕ずらし" value={state.lyricOffsetSec} min={-2} max={2} step={0.05}
-                    format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}秒`}
-                    onChange={(v) => props.onState({ lyricOffsetSec: v })} />
-                  <p className="note">
-                    {scene.cues.length
-                      ? `字幕${scene.cues.length}行を歌唱区間から自動推定。ずれたらスライダーで調整。`
-                      : "歌詞未入力のため字幕なし。録音ステップで歌詞を貼ると出ます。"}
-                  </p>
-                  <p className="note">
-                    書き出しは実時間です（{fmtTime(scene.duration)}かかります）。形式は環境依存で
-                    mp4が使える環境ではmp4、通常はwebmになります。
-                  </p>
                 </>
               ) : (
+                <div className="ok-row">
+                  <span className="ok-text">✓ 伴奏：{accompaniment.map((t) => t.name).join(" / ")}（{fmtTime(props.duration)}）</span>
+                  <Key small onClick={pickAccompaniment}>入れ替える</Key>
+                </div>
+              )}
+
+              <div className="record-card">
+                <button
+                  className={`record-btn ${props.recording ? "on" : ""}`}
+                  onClick={props.onToggleRecord} disabled={dis && !props.recording}>
+                  {props.countBeat > 0
+                    ? `カウント中… ${props.countBeat}`
+                    : props.recording ? "■ 止める" : "● 録音する"}
+                </button>
+                {(vocal || accompaniment.length > 0) && (
+                  <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 止める" : "▶ 聴く"}</Key>
+                )}
+              </div>
+              <p className="hint">
+                {props.recording
+                  ? "録音中です。歌い終わったら「止める」を押してください"
+                  : vocal
+                    ? "✓ 録音できました。もう一度押すと録り直せます"
+                    : "押すとカウントのあと伴奏が流れます。ヘッドホン推奨。マイクの許可を求められたら「許可」を押してください"}
+              </p>
+
+              <label className="field-row">
+                <span>曲名</span>
+                <input className="full" value={state.title} placeholder="例：夜に駆ける（あとでもOK）"
+                  aria-label="曲名"
+                  onChange={(e) => props.onState({ title: e.target.value })} />
+              </label>
+
+              {detail || lyricsOpen ? (
+                <label className="field-col">
+                  <span>歌詞（字幕になります・任意）</span>
+                  <textarea className="lyrics-box" value={state.lyrics}
+                    placeholder={"1行に1フレーズで歌詞を貼ってください\n字幕のタイミングは歌唱から自動で合わせます"}
+                    aria-label="歌詞"
+                    onChange={(e) => props.onState({ lyrics: e.target.value })} />
+                </label>
+              ) : (
+                <button className="ghost-row" onClick={() => setLyricsOpen(true)}>
+                  {lyricLines > 0
+                    ? `歌詞：${lyricLines}行（字幕になります）　開く`
+                    : "＋ 歌詞を貼る（字幕になります・任意）"}
+                </button>
+              )}
+
+              {detail && vocal && vocal.takes.length > 0 && (
+                <div className="take-list">
+                  <span className="field-label">録り直したテイク（{vocal.takes.length}）</span>
+                  {vocal.takes.map((t) => (
+                    <div className="take-row" key={t.id}>
+                      <span className="nm">{t.name}（{fmtTime(t.channels[0].length / t.sampleRate)}）</span>
+                      <Key small onClick={() => props.onAdoptTake(vocal.id, t.id)}>このテイクを使う</Key>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === "finish" && (
+            <div className="utaite-column">
+              <h2 className="utaite-heading">仕上げよう</h2>
+              {!vocal ? (
+                <div className="warn-card">
+                  <p>まだ歌が録れていません。先に歌を録りましょう。</p>
+                  <Key variant="primary" onClick={() => setStep("sing")}>歌う画面へ戻る</Key>
+                </div>
+              ) : (
                 <>
-                  {props.thumbnailUrl
-                    ? <img src={props.thumbnailUrl} alt="サムネイルプレビュー" className="utaite-preview" />
-                    : <p className="note">サムネイルを生成中…</p>}
+                  <button className="big-primary" disabled={dis} onClick={props.onFinish}>
+                    ✨ 仕上げる
+                  </button>
+                  <p className="hint">音程を整えて、ハモリを付けて、聴きやすくします。設定を変えたらもう一度押してください。</p>
+                  {state.finished && state.finishSummary && (
+                    <p className="ok-text">✓ {state.finishSummary}</p>
+                  )}
                   <div className="btn-row">
-                    <Key onClick={props.onMakeThumbnail}>サムネイルを作り直す</Key>
-                    <Key onClick={() => setStep(4)}>動画ステップで見直す</Key>
+                    <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 止める" : "▶ 聴く"}</Key>
+                    <Key onClick={props.onUndo}>仕上げ前に戻す</Key>
                   </div>
+
+                  <span className="field-label">音程の整え方</span>
+                  <div className="segmented" role="radiogroup" aria-label="音程の整え方">
+                    {CORRECTION_CHOICES.map((c) => {
+                      const sel = CORRECTION_CHOICES.reduce((best, x) =>
+                        Math.abs(x.value - state.pitchCorrection) < Math.abs(best.value - state.pitchCorrection) ? x : best,
+                      ).value === c.value;
+                      return (
+                        <button key={c.label} role="radio" aria-checked={sel}
+                          className={sel ? "sel" : ""}
+                          onClick={() => props.onState({ pitchCorrection: c.value })}>
+                          {c.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <Toggle label="上のハモリを付ける" on={state.harmonyUpper}
+                    onChange={(on) => props.onState({ harmonyUpper: on })} />
+                  <Toggle label="下のハモリを付ける" on={state.harmonyLower}
+                    onChange={(on) => props.onState({ harmonyLower: on })} />
+                  <Slider label="歌の音量" value={vocal.volumeDb} min={-12} max={12} step={0.5}
+                    format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}`}
+                    onChange={(v) => props.onVocalVolume(v)} />
                 </>
               )}
             </div>
           )}
-        </aside>
+
+          {step === "video" && !detail && (
+            <>
+              <span className="field-label big">見た目を選ぶ</span>
+              {styleGrid}
+              {ch.imageDataUrl ? (
+                <div className="ok-row">
+                  <span className="ok-text">✓ 立ち絵あり</span>
+                  <Key small onClick={() => void pickImage("character")}>替える</Key>
+                  <Key small onClick={() => patchCharacter({
+                    imageDataUrl: null, mouthHalfDataUrl: null, mouthOpenDataUrl: null,
+                  })}>外す</Key>
+                </div>
+              ) : (
+                <button className="ghost-row" onClick={() => void pickImage("character")}>
+                  ＋ 自分の立ち絵を使う（任意・透過PNG推奨）
+                </button>
+              )}
+              {state.finished && <p className="ok-text">✓ 音の仕上げ済み</p>}
+              {!vocal && <p className="hint">まだ歌が録れていません。「歌う」画面で録音すると、歌入りの動画になります。</p>}
+            </>
+          )}
+
+          {step === "video" && detail && (
+            <>
+              <div className="video-tabs" role="tablist" aria-label="動画設定">
+                {([["style", "スタイル"], ["bg", "背景"], ["character", "立ち絵"]] as const).map(([id, label]) => (
+                  <button key={id} role="tab" aria-selected={videoTab === id}
+                    className={`video-tab ${videoTab === id ? "sel" : ""}`}
+                    onClick={() => setVideoTab(id)}>{label}</button>
+                ))}
+              </div>
+              {videoTab === "style" && (
+                <>
+                  {styleGrid}
+                  <span className="field-label">画面の形</span>
+                  <div className="aspect-row" role="radiogroup" aria-label="画面の形">
+                    {([["9:16", "縦", "スマホ投稿"], ["1:1", "正方形", "汎用"], ["16:9", "横", "YouTube"]] as [VideoAspect, string, string][])
+                      .map(([a, label, use]) => (
+                        <button key={a} role="radio" aria-checked={state.aspect === a}
+                          className={`aspect-btn ${state.aspect === a ? "sel" : ""}`}
+                          onClick={() => props.onState({ aspect: a })}>
+                          <span className={`aspect-shape a-${a.replace(":", "-")}`} />
+                          <span>{label} {a}</span>
+                          <span className="aspect-use">{use}</span>
+                        </button>
+                      ))}
+                  </div>
+                  <details className="fine-adjust">
+                    <summary>細かい調整（字幕のずれ）</summary>
+                    <Slider label="字幕ずらし" value={state.lyricOffsetSec} min={-2} max={2} step={0.05}
+                      format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}秒`}
+                      onChange={(v) => props.onState({ lyricOffsetSec: v })} />
+                    <p className="hint">
+                      {scene.cues.length
+                        ? `字幕${scene.cues.length}行。歌とずれたらスライダーで合わせてください。`
+                        : "歌詞が無いので字幕は出ません。「歌う」画面で歌詞を貼ると出ます。"}
+                    </p>
+                  </details>
+                </>
+              )}
+              {videoTab === "bg" && (
+                <>
+                  <span className="field-label">背景の色</span>
+                  <div className="theme-grid" role="radiogroup" aria-label="背景の色">
+                    {VIDEO_THEMES.map((t) => (
+                      <button key={t.name} role="radio" aria-checked={state.bgThemeName === t.name}
+                        className={`theme-swatch ${state.bgThemeName === t.name ? "sel" : ""}`}
+                        style={{ background: t.bg, color: t.text }}
+                        onClick={() => props.onState({ bgThemeName: t.name })}>
+                        <span className="theme-dot" style={{ background: t.accent }} />
+                        {t.name}
+                      </button>
+                    ))}
+                  </div>
+                  {state.bgImageDataUrl ? (
+                    <div className="ok-row">
+                      <span className="ok-text">✓ 背景画像あり</span>
+                      <Key small onClick={() => void pickImage("bg")}>替える</Key>
+                      <Key small onClick={() => props.onState({ bgImageDataUrl: null })}>外す</Key>
+                    </div>
+                  ) : (
+                    <button className="ghost-row" onClick={() => void pickImage("bg")}>
+                      ＋ 背景画像を使う（任意）
+                    </button>
+                  )}
+                </>
+              )}
+              {videoTab === "character" && (
+                <>
+                  {ch.imageDataUrl ? (
+                    <div className="ok-row">
+                      <span className="ok-text">✓ 立ち絵あり</span>
+                      <Key small onClick={() => void pickImage("character")}>替える</Key>
+                      <Key small onClick={() => patchCharacter({
+                        imageDataUrl: null, mouthHalfDataUrl: null, mouthOpenDataUrl: null,
+                      })}>外す</Key>
+                    </div>
+                  ) : (
+                    <>
+                      <button className="big-primary" onClick={() => void pickImage("character")}>
+                        立ち絵を選ぶ（透過PNG推奨）
+                      </button>
+                      <p className="hint">立ち絵なしでも動画は作れます。</p>
+                    </>
+                  )}
+                  {ch.imageDataUrl && (
+                    <>
+                      <span className="field-label">位置</span>
+                      <div className="segmented" role="radiogroup" aria-label="立ち絵の位置">
+                        {([["left", "左"], ["center", "中央"], ["right", "右"], ["bottom", "下寄せ"]] as [CharacterPosition, string][])
+                          .map(([p, label]) => (
+                            <button key={p} role="radio" aria-checked={ch.position === p}
+                              className={ch.position === p ? "sel" : ""}
+                              onClick={() => patchCharacter({ position: p })}>{label}</button>
+                          ))}
+                      </div>
+                      <Slider label="大きさ" value={ch.scale} min={0.3} max={1.1} step={0.01}
+                        format={(v) => `${Math.round(v * 100)}%`}
+                        onChange={(v) => patchCharacter({ scale: v })} />
+                      <div className="toggle-grid">
+                        <Toggle label="影" on={ch.shadow} onChange={(on) => patchCharacter({ shadow: on })} />
+                        <Toggle label="縁取り" on={ch.outline} onChange={(on) => patchCharacter({ outline: on })} />
+                        <Toggle label="口パク" on={ch.lipSync} onChange={(on) => patchCharacter({ lipSync: on })} />
+                        <Toggle label="揺れ" on={ch.sway} onChange={(on) => patchCharacter({ sway: on })} />
+                      </div>
+                      <details className="fine-adjust">
+                        <summary>細かい調整（形・口の差分）</summary>
+                        <span className="field-label">切り抜きの形</span>
+                        <div className="segmented" role="radiogroup" aria-label="切り抜きの形">
+                          {([["none", "なし（透過）"], ["circle", "円形"], ["rect", "四角"]] as [CharacterMask, string][])
+                            .map(([m, label]) => (
+                              <button key={m} role="radio" aria-checked={ch.mask === m}
+                                className={ch.mask === m ? "sel" : ""}
+                                onClick={() => patchCharacter({ mask: m })}>{label}</button>
+                            ))}
+                        </div>
+                        <div className="btn-row">
+                          <Key small onClick={() => void pickImage("mouthHalf")}>
+                            口の差分・半開き{ch.mouthHalfDataUrl ? "（設定済み）" : ""}
+                          </Key>
+                          <Key small onClick={() => void pickImage("mouthOpen")}>
+                            口の差分・全開{ch.mouthOpenDataUrl ? "（設定済み）" : ""}
+                          </Key>
+                        </div>
+                        <p className="hint">差分が無くても、歌の大きさに合わせて動きます。</p>
+                      </details>
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {step === "post" && (
+            <>
+              <h2 className="utaite-heading">投稿しよう</h2>
+              {!vocal && (
+                <div className="warn-card">
+                  <p>まだ歌が録れていません。このまま保存すると伴奏だけの動画になります。</p>
+                  <Key onClick={() => setStep("sing")}>歌う画面へ戻る</Key>
+                </div>
+              )}
+              <button className="big-primary" disabled={dis}
+                onClick={() => props.onSavePostSet(postText)}>
+                投稿セットを保存
+              </button>
+              <p className="hint">
+                動画＋サムネイル＋投稿文がまとめて保存されます。
+                書き出しは曲の長さ（約{fmtTime(scene.duration)}）ほどかかります。
+                保存できたら、投稿先に動画と投稿文を貼ってください。
+              </p>
+              <label className="field-col grow">
+                <span>投稿文</span>
+                <textarea className="lyrics-box post-box" value={postText} aria-label="投稿文"
+                  onChange={(e) => { postEditedRef.current = true; setPostText(e.target.value); }} />
+              </label>
+              <div className="btn-row">
+                <Key onClick={() => {
+                  void navigator.clipboard.writeText(postText)
+                    .then(() => props.notify("投稿文をコピーしました"))
+                    .catch(() => props.notify("コピーできませんでした。投稿文を選択して手動でコピーしてください"));
+                }}>投稿文をコピー</Key>
+                {detail && (
+                  <>
+                    <Key disabled={dis} onClick={props.onSaveThumbnail}>サムネイルだけ保存</Key>
+                    <Key disabled={dis} onClick={props.onExportVideo}>動画だけ保存</Key>
+                    <Key onClick={() => { postEditedRef.current = false; setPostText(buildPostText(state.title)); }}>
+                      雛形に戻す
+                    </Key>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {isPreviewStep && (
+          <aside className="utaite-side">
+            <div className="utaite-preview-wrap">
+              <div className="preview-stage">
+                {step === "video" ? (
+                  <canvas ref={previewRef} width={pw} height={ph} className="utaite-preview" />
+                ) : props.thumbnailUrl ? (
+                  <img src={props.thumbnailUrl} alt="サムネイル" className="utaite-preview" />
+                ) : (
+                  <p className="hint">サムネイルを作っています…</p>
+                )}
+              </div>
+              <div className="preview-bar">
+                {step === "video" ? (
+                  <>
+                    <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 止める" : "▶ 再生"}</Key>
+                    {detail ? (
+                      <div className="preview-time">
+                        <Slider label="時刻" value={Math.min(previewT, scene.duration)}
+                          min={0} max={Math.max(0.1, scene.duration)} step={0.05}
+                          format={(v) => fmtTime(v)}
+                          onChange={(v) => setPreviewT(v)} />
+                      </div>
+                    ) : (
+                      <span className="preview-clock">{fmtTime(Math.min(previewT, scene.duration))} / {fmtTime(scene.duration)}</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="field-label">サムネイル</span>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
       </div>
 
       <footer className="utaite-foot">
-        <Key disabled={step === 1} onClick={() => setStep((step - 1) as UtaiteStep)}>← 戻る</Key>
-        <span className="status-line" role="status">{props.busy ?? props.status}</span>
-        {step < 5 ? (
-          <Key variant="primary" onClick={() => setStep((step + 1) as UtaiteStep)}>
-            次へ: {UTAITE_STEPS[step].label} →
-          </Key>
-        ) : (
-          <Key variant="primary" onClick={props.onClose}>完了（スタジオへ戻る）</Key>
-        )}
+        <Key disabled={stepIndex === 0} onClick={() => setStep(screens[stepIndex - 1].step)}>← 戻る</Key>
+        <span className="status-line" role="status">{props.busy ?? (alert ? "" : props.status)}</span>
+        <Key variant="primary" className={nextReady ? "ready" : ""} disabled={dis && step !== "post"}
+          onClick={goNext}>
+          {nextLabel}
+        </Key>
       </footer>
     </div>
   );

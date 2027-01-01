@@ -163,3 +163,50 @@ describe("立ち絵・スタイル設定", () => {
     expect(mouthStateForLevel(0.9)).toBe("open");
   });
 });
+
+describe("簡易/詳細モードと画面圧縮", () => {
+  it("既定は簡易モード・歌う画面・補正は弱め既定", () => {
+    const d = defaultUtaite();
+    expect(d.mode).toBe("simple");
+    expect(d.step).toBe("sing");
+    expect(d.pitchCorrection).toBe(FINISH_CORRECTION);
+  });
+
+  it("旧数値ステップを新画面へ移行する（1,2→歌う / 3→仕上げ / 4→動画 / 5→投稿）", () => {
+    const legacy = (step: number) =>
+      normalizeUtaite({ step } as never).step;
+    expect(legacy(1)).toBe("sing");
+    expect(legacy(2)).toBe("sing");
+    expect(legacy(3)).toBe("video"); // 簡易に仕上げ画面は無い
+    expect(legacy(4)).toBe("video");
+    expect(legacy(5)).toBe("post");
+    expect(normalizeUtaite({ step: 3, mode: "detail" } as never).step).toBe("finish");
+  });
+
+  it("モードと設定は保存値をそのまま引き継ぐ（切替で作業が消えない）", () => {
+    const s = normalizeUtaite({
+      mode: "detail", step: "video", title: "曲", lyrics: "歌詞",
+      pitchCorrection: 0.85, harmonyLower: true, aspect: "16:9",
+    });
+    expect(s.mode).toBe("detail");
+    expect(s.title).toBe("曲");
+    expect(s.lyrics).toBe("歌詞");
+    expect(s.pitchCorrection).toBe(0.85);
+    expect(s.harmonyLower).toBe(true);
+    expect(s.aspect).toBe("16:9");
+    // 簡易へ戻しても設定値は残る
+    const back = normalizeUtaite({ ...s, mode: "simple" });
+    expect(back.pitchCorrection).toBe(0.85);
+    expect(back.aspect).toBe("16:9");
+  });
+
+  it("詳細モードの補正の強さが仕上げに反映される", () => {
+    const strong = runFinish(songProject(), { harmonyUpper: false, harmonyLower: false, correction: 0.85 });
+    expect(strong.project.tracks.find((t) => t.role === "vocal")!.pitch.correction).toBe(0.85);
+    const none = runFinish(songProject(), { harmonyUpper: false, harmonyLower: false, correction: 0 });
+    expect(none.project.tracks.find((t) => t.role === "vocal")!.pitch.correction).toBe(0);
+    // 画面文言に専門用語を出さない
+    expect(strong.summary).not.toContain("LUFS");
+    expect(strong.steps.join()).not.toContain("LUFS");
+  });
+});

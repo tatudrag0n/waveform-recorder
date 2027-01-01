@@ -2486,6 +2486,7 @@ public class MainActivity extends Activity {
 
     private void showOverlay(String title, View content) {
         if (overlayPage == null || content == null) return;
+        if (!flowOpen) updateFlowChrome(false);
         if (settingsOpen) closeSettings();
         if (content.getParent() != overlayContainer) {
             if (content.getParent() instanceof ViewGroup) {
@@ -2512,6 +2513,7 @@ public class MainActivity extends Activity {
 
     private void closeOverlay() {
         if (overlayPage == null) return;
+        updateFlowChrome(false);
         overlayOpen = false;
         flowOpen = false;
         flowCharacterMode = false;
@@ -5400,6 +5402,8 @@ public class MainActivity extends Activity {
         d.flowBgMode = flow.bgMode;
         d.flowBgImageFile = flow.bgImageFile;
         d.flowSubtitleOffsetSec = flow.subtitleOffsetSec;
+        d.flowSimpleMode = flow.simpleMode;
+        d.flowPitchStrength = flow.pitchStrength;
         d.flowCharacterOn = flow.characterOn;
         d.flowCharacterFile = flow.characterFile;
         d.flowMouthFiles.clear();
@@ -5692,6 +5696,8 @@ public class MainActivity extends Activity {
         flow.bgImageFile = data.flowBgImageFile == null
                 ? "" : data.flowBgImageFile;
         flow.subtitleOffsetSec = data.flowSubtitleOffsetSec;
+        flow.simpleMode = data.flowSimpleMode;
+        flow.pitchStrength = data.flowPitchStrength;
         flow.characterOn = data.flowCharacterOn;
         flow.characterFile = data.flowCharacterFile == null
                 ? "" : data.flowCharacterFile;
@@ -8609,6 +8615,18 @@ public class MainActivity extends Activity {
     // 伴奏→録音→仕上げ→動画→投稿を1画面パネルで一気通貫。
     // 進捗と設定はプロジェクトに保存され、途中で閉じても再開できる。
 
+    /**
+     * 動画・投稿・立ち絵設定ではプレビューを最大化するため、
+     * 上部バーとトランスポートを隠す（編集モードと同じ扱い）。
+     * 録音ボタン等はこのステップでは使わない。
+     */
+    private void updateFlowChrome(boolean bigPreview) {
+        if (editMode) return;
+        int vis = bigPreview ? View.GONE : View.VISIBLE;
+        if (topBarLayout != null) topBarLayout.setVisibility(vis);
+        if (transportLayout != null) transportLayout.setVisibility(vis);
+    }
+
     private void openFlow(int step) {
         flow.step = Math.max(0, Math.min(4, step));
         flowOpen = true;
@@ -8650,7 +8668,7 @@ public class MainActivity extends Activity {
 
     private Button flowChip(String text, boolean active) {
         Button b = active ? primaryButton(text) : secondaryButton(text);
-        b.setTextSize(12);
+        b.setTextSize(13);
         b.setSingleLine(true);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         return b;
@@ -8675,7 +8693,7 @@ public class MainActivity extends Activity {
     private TextView flowGuide(String text) {
         TextView label = new TextView(this);
         label.setText(text);
-        label.setTextSize(12);
+        label.setTextSize(13);
         label.setTextColor(theme().muted);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -8707,6 +8725,7 @@ public class MainActivity extends Activity {
     }
 
     private View buildFlowPanel() {
+        updateFlowChrome(flowCharacterMode || flow.step >= 3);
         Themes.Theme t = theme();
         flowRecordButton = null;
         flowFinishButton = null;
@@ -8734,16 +8753,45 @@ public class MainActivity extends Activity {
             return panel;
         }
 
-        // 進捗ステップ（タップで移動できる）。
+        // モード切替（上部固定）。切替えても作業内容は失われない。
+        LinearLayout modeRow = flowRow();
+        String[] modeLabels = {"かんたん", "くわしく"};
+        for (int i = 0; i < 2; i++) {
+            final boolean simple = i == 0;
+            Button chip = flowChip(modeLabels[i],
+                    flow.simpleMode == simple);
+            chip.setTextSize(14);
+            chip.setContentDescription(simple
+                    ? "かんたんモード。伴奏・歌う・動画・投稿だけ"
+                    : "くわしくモード。全ての調整が使えます");
+            chip.setOnClickListener(v -> {
+                if (flow.simpleMode == simple) return;
+                flow.simpleMode = simple;
+                if (simple && flow.step == 2) flow.step = 3;
+                markDirty();
+                refreshFlowPanel();
+            });
+            modeRow.addView(chip, flowWeightLp(48, i == 0));
+        }
+        panel.addView(modeRow);
+
+        // 進捗ステップ（タップで移動できる）。かんたんは4つ
+        // （仕上げは自動）、くわしくは5つ。
+        int[] stepIds = flow.simpleMode
+                ? new int[]{0, 1, 3, 4} : new int[]{0, 1, 2, 3, 4};
+        String[] stepLabels = flow.simpleMode
+                ? new String[]{"伴奏", "歌う", "動画", "投稿"}
+                : UtaiteFlow.STEP_LABELS;
         LinearLayout steps = new LinearLayout(this);
         steps.setOrientation(LinearLayout.HORIZONTAL);
         steps.setBackground(Material.channel(t, density(), dp(4)));
         steps.setPadding(dp(3), dp(3), dp(3), dp(3));
-        for (int i = 0; i < UtaiteFlow.STEP_LABELS.length; i++) {
-            final int step = i;
+        for (int si = 0; si < stepIds.length; si++) {
+            final int step = stepIds[si];
+            final int i = step;
             Button key = new Button(this);
-            key.setText((i + 1) + " " + UtaiteFlow.STEP_LABELS[i]);
-            key.setTextSize(12);
+            key.setText((si + 1) + " " + stepLabels[si]);
+            key.setTextSize(13);
             key.setAllCaps(false);
             key.setSingleLine(true);
             flatButton(key);
@@ -8760,7 +8808,7 @@ public class MainActivity extends Activity {
                 key.setPaintFlags(key.getPaintFlags()
                         | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
             }
-            key.setContentDescription(UtaiteFlow.STEP_LABELS[i]
+            key.setContentDescription(stepLabels[si]
                     + "ステップ" + (active ? "（現在）" : ""));
             key.setOnClickListener(v -> {
                 flow.step = step;
@@ -8769,10 +8817,12 @@ public class MainActivity extends Activity {
                 if (step >= 3) ensureFlowBlobsAsync();
             });
             addPressMotion(key);
-            steps.addView(key, new LinearLayout.LayoutParams(0, dp(42), 1f));
+            steps.addView(key, new LinearLayout.LayoutParams(0, dp(48), 1f));
         }
         panel.addView(steps);
-        panel.addView(flowGuide(flowStepGuide()));
+        if (flow.step < 3) {
+            panel.addView(flowGuide(flowStepGuide()));
+        }
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -8786,39 +8836,63 @@ public class MainActivity extends Activity {
         panel.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        flowStatusLabel = flowGuide(flowStatusText());
-        panel.addView(flowStatusLabel);
-
         LinearLayout nav = flowRow();
         Button back = secondaryButton(flow.step == 0 ? "閉じる" : "戻る");
-        back.setTextSize(14);
+        back.setTextSize(15);
         back.setSingleLine(true);
         back.setOnClickListener(v -> {
             if (flow.step == 0) {
                 markDirty();
                 closeFlow();
             } else {
-                flow.step--;
+                flow.step = flow.simpleMode && flow.step == 3
+                        ? 1 : flow.step - 1;
                 markDirty();
                 refreshFlowPanel();
             }
         });
-        nav.addView(back, flowWeightLp(52, true));
+        nav.addView(back, flowWeightLp(56, true));
         Button next = primaryButton(flow.step == 4 ? "完了" : "次へ");
-        next.setTextSize(15);
+        next.setTextSize(16);
         next.setSingleLine(true);
+        next.setEnabled(!flowFinishing);
         next.setOnClickListener(v -> {
             if (flow.step >= 4) {
                 markDirty();
                 closeFlow();
                 return;
             }
-            flow.step++;
+            if (flow.simpleMode && flow.step == 0
+                    && flowAccompanimentTrack() == null
+                    && flowVocalTrack() == null) {
+                toast("先に伴奏を選んでください。デモで試すこともできます");
+                return;
+            }
+            if (flow.simpleMode && flow.step == 1) {
+                if (flowVocalTrack() == null) {
+                    toast("先に録音してください。"
+                            + "録音済みファイルも使えます");
+                    return;
+                }
+                if (!flow.finished) {
+                    // かんたんモードの仕上げは自動。
+                    runFlowFinish(() -> {
+                        flow.step = 3;
+                        markDirty();
+                        refreshFlowPanel();
+                        ensureFlowBlobsAsync();
+                    });
+                    return;
+                }
+                flow.step = 3;
+            } else {
+                flow.step++;
+            }
             markDirty();
             refreshFlowPanel();
             if (flow.step >= 3) ensureFlowBlobsAsync();
         });
-        nav.addView(next, flowWeightLp(52, false));
+        nav.addView(next, flowWeightLp(56, false));
         panel.addView(nav);
         return panel;
     }
@@ -8837,9 +8911,9 @@ public class MainActivity extends Activity {
 
     private String flowStepGuide() {
         switch (flow.step) {
-            case 0: return "曲名と伴奏を入れて、歌詞を貼るだけ";
-            case 1: return "伴奏を聴きながら歌う（ヘッドホン推奨）";
-            case 2: return "ボタン1つで補正・ハモリ・ミックス・マスター";
+            case 0: return "伴奏を選んで、歌詞を貼るだけ（歌詞は任意）";
+            case 1: return "ヘッドホンを付けて、伴奏を聴きながら歌う";
+            case 2: return "ボタン1つで音程・ハモリ・音量を整える";
             case 3: return "スタイルとサイズを選んでプレビュー→書き出し";
             default: return "動画・サムネイル・投稿文をまとめて共有";
         }
@@ -8900,6 +8974,9 @@ public class MainActivity extends Activity {
             content.addView(flowGuide("伴奏: " + acc.name + "（"
                     + WaveMath.formatTime(
                             acc.pcm.length / (double) SAMPLE_RATE) + "）"));
+        } else {
+            content.addView(flowGuide(
+                    "MP3・WAVなどの伴奏ファイルが使えます"));
         }
 
         content.addView(sectionLabel("歌詞（字幕になります・任意）"));
@@ -8937,6 +9014,10 @@ public class MainActivity extends Activity {
         content.addView(lyrics, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        if (flow.simpleMode && flowVocalTrack() == null && !recording) {
+            content.addView(flowGuide(
+                    "●を押すと伴奏が流れます。マイク許可が出たら許可してください"));
+        }
         LinearLayout optionRow = flowRow();
         CheckBox countInBox = new CheckBox(this);
         countInBox.setText("カウントイン");
@@ -8949,16 +9030,18 @@ public class MainActivity extends Activity {
             if (countInBoxRef != null) countInBoxRef.setChecked(checked);
             markDirty();
         });
-        optionRow.addView(countInBox, flowWeightLp(44, true));
+        if (!flow.simpleMode) {
+            optionRow.addView(countInBox, flowWeightLp(48, true));
+        }
         Mixer.Track vocal = flowVocalTrack();
         TextView takeLabel = flowGuide(vocal == null
                 ? "まだ歌唱なし" : "歌唱あり: " + vocal.name);
-        optionRow.addView(takeLabel, flowWeightLp(44, false));
+        optionRow.addView(takeLabel, flowWeightLp(48, false));
         content.addView(optionRow);
 
         flowRecordButton = primaryButton(recording
                 ? "■ 止める" : "● 録音する");
-        flowRecordButton.setTextSize(17);
+        flowRecordButton.setTextSize(18);
         flowRecordButton.setSingleLine(true);
         flowRecordButton.setContentDescription(recording
                 ? "録音を止める" : "カウントインのあと録音を開始");
@@ -8972,7 +9055,7 @@ public class MainActivity extends Activity {
         });
         LinearLayout recRow = flowRow();
         recRow.addView(flowRecordButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
         content.addView(recRow);
 
         LinearLayout actions = flowRow();
@@ -9020,7 +9103,7 @@ public class MainActivity extends Activity {
         LinearLayout toggles = new LinearLayout(this);
         toggles.setOrientation(LinearLayout.VERTICAL);
         CheckBox pitchBox = new CheckBox(this);
-        pitchBox.setText("ピッチ補正（弱め・自然さ優先）");
+        pitchBox.setText("音程を整える");
         pitchBox.setSingleLine(true);
         pitchBox.setChecked(flow.pitchOn);
         styleToggle(pitchBox);
@@ -9029,9 +9112,9 @@ public class MainActivity extends Activity {
             markDirty();
         });
         toggles.addView(pitchBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         CheckBox harmonyBox = new CheckBox(this);
-        harmonyBox.setText("ハモリ生成（上下）");
+        harmonyBox.setText("ハモリを足す（上と下）");
         harmonyBox.setSingleLine(true);
         harmonyBox.setChecked(flow.harmonyOn);
         styleToggle(harmonyBox);
@@ -9040,10 +9123,25 @@ public class MainActivity extends Activity {
             markDirty();
         });
         toggles.addView(harmonyBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         content.addView(toggles);
-        content.addView(flowGuide(
-                "おまかせミックスとマスター -8.5 LUFS は自動で入ります"));
+        // 音程補正の強さ（くわしくモードの調整）。
+        LinearLayout strengthRow = flowRow();
+        String[] strengthLabels = {"補正 弱め", "補正 標準", "補正 強め"};
+        double[] strengthValues = {0.25, 0.45, 0.7};
+        for (int i = 0; i < 3; i++) {
+            final double value = strengthValues[i];
+            Button chip = flowChip(strengthLabels[i],
+                    Math.abs(flow.pitchStrength - value) < 0.01);
+            chip.setEnabled(flow.pitchOn);
+            chip.setOnClickListener(v -> {
+                flow.pitchStrength = value;
+                markDirty();
+                refreshFlowPanel();
+            });
+            strengthRow.addView(chip, flowWeightLp(48, i == 0));
+        }
+        content.addView(strengthRow);
 
         flowFinishButton = primaryButton(flowFinishing
                 ? "仕上げ中…" : flow.finished ? "もう一度仕上げる" : "仕上げ");
@@ -9054,7 +9152,7 @@ public class MainActivity extends Activity {
         flowFinishButton.setOnClickListener(v -> runFlowFinish());
         LinearLayout finishRow = flowRow();
         finishRow.addView(flowFinishButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
         content.addView(finishRow);
 
         TextView summary = new TextView(this);
@@ -9063,7 +9161,7 @@ public class MainActivity extends Activity {
                         ? "先に録音ステップで歌ってください"
                         : "仕上げると、ここに結果が出ます")
                 : flowFinishSummary);
-        summary.setTextSize(13);
+        summary.setTextSize(14);
         summary.setTextColor(theme().text);
         summary.setMaxLines(3);
         summary.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -9107,6 +9205,10 @@ public class MainActivity extends Activity {
     }
 
     private void runFlowFinish() {
+        runFlowFinish(null);
+    }
+
+    private void runFlowFinish(Runnable onDone) {
         if (flowFinishing || flowVocalTrack() == null) return;
         stopPlayback();
         flowFinishing = true;
@@ -9118,7 +9220,8 @@ public class MainActivity extends Activity {
             UtaiteFlow.FinishResult result;
             synchronized (tracks) {
                 result = UtaiteFlow.finish(tracks, master, SAMPLE_RATE,
-                        flow.pitchOn, flow.harmonyOn, MAX_TRACKS);
+                        flow.pitchOn, flow.pitchStrength,
+                        flow.harmonyOn, MAX_TRACKS);
             }
             handler.post(() -> {
                 flowFinishing = false;
@@ -9139,7 +9242,12 @@ public class MainActivity extends Activity {
                 rebuildTrackUi();
                 scheduleRender();
                 markDirty();
-                refreshFlowPanel();
+                if (result.ok && onDone != null) {
+                    onDone.run();
+                } else {
+                    if (!result.ok) toast(result.summary);
+                    refreshFlowPanel();
+                }
                 updateControls();
             });
         }, "utaite-finish").start();
@@ -9164,50 +9272,100 @@ public class MainActivity extends Activity {
         updateControls();
     }
 
-    // ---- step 3: 動画
-    private void buildFlowStepVideo(LinearLayout content) {
-        LinearLayout pageRow = flowRow();
-        String[] pages = {"見た目", "設定・書き出し"};
-        for (int i = 0; i < 2; i++) {
-            final int page = i;
-            Button chip = flowChip(pages[i], flowVideoPage == i);
-            chip.setOnClickListener(v -> {
-                flowVideoPage = page;
-                refreshFlowPanel();
-            });
-            pageRow.addView(chip, flowWeightLp(40, i == 0));
-        }
-        content.addView(pageRow);
-        flowPreviewView = new ImageView(this);
+    /**
+     * 動画プレビュー枠。選択画面比の実寸で測るので、縦は縦に・
+     * 横は横に表示領域いっぱいまで広がり、両脇に黒帯が出ない。
+     * 余った場所はパネルの地色のまま（黒い箱に見せない）。
+     */
+    private View flowPreviewContainer(String description) {
+        final int[] size = flowVideoSize();
+        FrameLayout frame = new FrameLayout(this);
+        flowPreviewView = new ImageView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int boxW = MeasureSpec.getSize(widthSpec);
+                int boxH = MeasureSpec.getSize(heightSpec);
+                int[] fit = UtaiteFlow.previewFit(boxW, boxH,
+                        size[0], size[1]);
+                setMeasuredDimension(fit[0], fit[1]);
+            }
+        };
         flowPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        flowPreviewView.setBackgroundColor(theme().panel);
-        flowPreviewView.setContentDescription("動画プレビュー（"
-                + UtaiteFlow.styleLabel(flow.styleId) + "）");
-        content.addView(flowPreviewView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        updateFlowPreview();
+        flowPreviewView.setContentDescription(description);
+        frame.addView(flowPreviewView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        return frame;
+    }
 
-        if (flowVideoPage == 0) {
+    /**
+     * スタイル選択は名前ではなく見た目で選ぶ: 6スタイルの
+     * ミニプレビューを並べ、タップで選ぶ（両モード共通）。
+     */
+    private View flowStyleGrid() {
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        VideoScene.Scene scene = buildFlowScene();
+        double duration = Math.max(0.1,
+                timelineFrames() / (double) SAMPLE_RATE);
+        double time = flowPreviewTime(duration);
+        int[] size = flowVideoSize();
+        int thumbW = 216;
+        int thumbH = Math.max(72, Math.min(384,
+                thumbW * size[1] / size[0]));
+        String originalStyle = scene.styleId;
         for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
             LinearLayout row = flowRow();
             for (int col = 0; col < 3; col++) {
                 int i = rowIdx * 3 + col;
-                String id = UtaiteFlow.STYLE_IDS[i];
-                Button chip = flowChip(UtaiteFlow.STYLE_LABELS[i],
-                        id.equals(flow.styleId));
-                chip.setContentDescription("スタイル "
-                        + UtaiteFlow.STYLE_LABELS[i]);
-                chip.setOnClickListener(v -> {
+                final String id = UtaiteFlow.STYLE_IDS[i];
+                boolean selected = id.equals(flow.styleId);
+                LinearLayout cell = new LinearLayout(this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                cell.setPadding(dp(4), dp(4), dp(4), dp(2));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(theme().surface);
+                bg.setCornerRadius(dp(4));
+                bg.setStroke(dp(selected ? 3 : 1),
+                        selected ? theme().accent : theme().hairline);
+                cell.setBackground(bg);
+                cell.setClickable(true);
+                cell.setContentDescription("スタイル "
+                        + UtaiteFlow.STYLE_LABELS[i]
+                        + (selected ? "（選択中）" : ""));
+                cell.setOnClickListener(v -> {
                     flow.styleId = id;
                     videoStyle = id;
                     markDirty();
                     refreshFlowPanel();
                 });
-                row.addView(chip, flowWeightLp(42, col == 0));
+                scene.styleId = id;
+                ImageView thumb = new ImageView(this);
+                thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                thumb.setImageBitmap(VideoScene.render(scene, thumbW,
+                        thumbH, time, duration, false));
+                cell.addView(thumb, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                TextView label = new TextView(this);
+                label.setText(UtaiteFlow.STYLE_LABELS[i]);
+                label.setTextSize(12);
+                label.setSingleLine(true);
+                label.setGravity(Gravity.CENTER);
+                label.setTextColor(theme().text);
+                label.setTypeface(selected
+                        ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                cell.addView(label, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
+                row.addView(cell, flowWeightLp(74, col == 0));
             }
-            content.addView(row);
+            grid.addView(row);
         }
+        scene.styleId = originalStyle;
+        return grid;
+    }
 
+    private LinearLayout flowAspectRow() {
         LinearLayout aspectRow = flowRow();
         int[] aspectIds = {100, 101, 102};
         String[] aspectLabels = {"9:16 縦", "1:1 正方形", "16:9 横"};
@@ -9219,59 +9377,13 @@ public class MainActivity extends Activity {
                 markDirty();
                 refreshFlowPanel();
             });
-            aspectRow.addView(chip, flowWeightLp(42, i == 0));
+            aspectRow.addView(chip, flowWeightLp(48, i == 0));
         }
-        content.addView(aspectRow);
-        content.addView(flowGuide("立ち絵・背景・字幕ずれは設定ページから"));
-        return;
-        }
+        return aspectRow;
+    }
 
-        LinearLayout optionRow = flowRow();
-        Button character = secondaryButton(flow.hasCharacter()
-                ? "立ち絵あり" : "立ち絵を設定");
-        character.setTextSize(12);
-        character.setSingleLine(true);
-        character.setOnClickListener(v -> {
-            flowCharacterMode = true;
-            refreshFlowPanel();
-        });
-        optionRow.addView(character, flowWeightLp(42, true));
-        Button bg = secondaryButton("image".equals(flow.bgMode)
-                ? "背景: 画像" : "背景: テーマ");
-        bg.setTextSize(12);
-        bg.setSingleLine(true);
-        bg.setOnClickListener(v -> {
-            flowCharacterMode = true;
-            refreshFlowPanel();
-        });
-        optionRow.addView(bg, flowWeightLp(42, false));
-        Button subMinus = secondaryButton("字幕−");
-        subMinus.setTextSize(12);
-        subMinus.setSingleLine(true);
-        subMinus.setContentDescription("字幕を0.5秒早める");
-        subMinus.setOnClickListener(v -> {
-            flow.subtitleOffsetSec = Math.max(-10,
-                    flow.subtitleOffsetSec - 0.5);
-            markDirty();
-            refreshFlowPanel();
-        });
-        optionRow.addView(subMinus, flowWeightLp(42, false));
-        Button subPlus = secondaryButton("字幕＋");
-        subPlus.setTextSize(12);
-        subPlus.setSingleLine(true);
-        subPlus.setContentDescription("字幕を0.5秒遅らせる");
-        subPlus.setOnClickListener(v -> {
-            flow.subtitleOffsetSec = Math.min(10,
-                    flow.subtitleOffsetSec + 0.5);
-            markDirty();
-            refreshFlowPanel();
-        });
-        optionRow.addView(subPlus, flowWeightLp(42, false));
-        content.addView(optionRow);
-        content.addView(flowGuide("字幕ずれ "
-                + String.format(Locale.US, "%+.1f秒", flow.subtitleOffsetSec)
-                + " / スタイル " + UtaiteFlow.styleLabel(flow.styleId)));
-
+    /** 書き出しボタン＋進捗（両モード共通の主要操作）。 */
+    private void addFlowExportControls(LinearLayout content) {
         flowExportProgress = new ProgressBar(this, null,
                 android.R.attr.progressBarStyleHorizontal);
         flowExportProgress.setMax(1000);
@@ -9285,7 +9397,7 @@ public class MainActivity extends Activity {
 
         flowExportButton = primaryButton(exporting
                 ? "書き出し中…（タップで中止）" : "この見た目で動画を書き出す");
-        flowExportButton.setTextSize(15);
+        flowExportButton.setTextSize(16);
         flowExportButton.setSingleLine(true);
         flowExportButton.setEnabled(!tracks.isEmpty() && !recording);
         flowExportButton.setOnClickListener(v -> {
@@ -9298,8 +9410,107 @@ public class MainActivity extends Activity {
         });
         LinearLayout exportRow = flowRow();
         exportRow.addView(flowExportButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
         content.addView(exportRow);
+        if (exporting) {
+            content.addView(flowGuide(
+                    "書き出し中はこの画面を閉じないでください"));
+        }
+    }
+
+    // ---- step 3: 動画
+    private void buildFlowStepVideo(LinearLayout content) {
+        if (!flow.simpleMode) {
+            LinearLayout pageRow = flowRow();
+            String[] pages = {"見た目", "設定・書き出し"};
+            for (int i = 0; i < 2; i++) {
+                final int page = i;
+                Button chip = flowChip(pages[i], flowVideoPage == i);
+                chip.setOnClickListener(v -> {
+                    flowVideoPage = page;
+                    refreshFlowPanel();
+                });
+                pageRow.addView(chip, flowWeightLp(48, i == 0));
+            }
+            content.addView(pageRow);
+        }
+        content.addView(flowPreviewContainer("動画プレビュー（"
+                + UtaiteFlow.styleLabel(flow.styleId) + "）"),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        updateFlowPreview();
+
+        if (flow.simpleMode) {
+            // かんたん: 見た目を選んで、そのまま書き出す。
+            content.addView(flowStyleGrid());
+            LinearLayout aspectRow = flowAspectRow();
+            Button character = secondaryButton(flow.hasCharacter()
+                    ? "立ち絵あり" : "立ち絵を選ぶ");
+            character.setTextSize(13);
+            character.setSingleLine(true);
+            character.setOnClickListener(v -> {
+                flowCharacterMode = true;
+                refreshFlowPanel();
+            });
+            aspectRow.addView(character, flowWeightLp(48, false));
+            content.addView(aspectRow);
+            addFlowExportControls(content);
+            return;
+        }
+
+        if (flowVideoPage == 0) {
+            content.addView(flowStyleGrid());
+            content.addView(flowAspectRow());
+            return;
+        }
+
+        LinearLayout optionRow = flowRow();
+        Button character = secondaryButton(flow.hasCharacter()
+                ? "立ち絵あり" : "立ち絵を設定");
+        character.setTextSize(13);
+        character.setSingleLine(true);
+        character.setOnClickListener(v -> {
+            flowCharacterMode = true;
+            refreshFlowPanel();
+        });
+        optionRow.addView(character, flowWeightLp(48, true));
+        Button bg = secondaryButton("image".equals(flow.bgMode)
+                ? "背景: 画像" : "背景: テーマ");
+        bg.setTextSize(13);
+        bg.setSingleLine(true);
+        bg.setOnClickListener(v -> {
+            flowCharacterMode = true;
+            refreshFlowPanel();
+        });
+        optionRow.addView(bg, flowWeightLp(48, false));
+        Button subMinus = secondaryButton("字幕−");
+        subMinus.setTextSize(13);
+        subMinus.setSingleLine(true);
+        subMinus.setContentDescription("字幕を0.5秒早める");
+        subMinus.setOnClickListener(v -> {
+            flow.subtitleOffsetSec = Math.max(-10,
+                    flow.subtitleOffsetSec - 0.5);
+            markDirty();
+            refreshFlowPanel();
+        });
+        optionRow.addView(subMinus, flowWeightLp(48, false));
+        Button subPlus = secondaryButton("字幕＋");
+        subPlus.setTextSize(13);
+        subPlus.setSingleLine(true);
+        subPlus.setContentDescription("字幕を0.5秒遅らせる");
+        subPlus.setOnClickListener(v -> {
+            flow.subtitleOffsetSec = Math.min(10,
+                    flow.subtitleOffsetSec + 0.5);
+            markDirty();
+            refreshFlowPanel();
+        });
+        optionRow.addView(subPlus, flowWeightLp(48, false));
+        content.addView(optionRow);
+        content.addView(flowGuide("字幕ずれ "
+                + String.format(Locale.US, "%+.1f秒", flow.subtitleOffsetSec)
+                + " / スタイル " + UtaiteFlow.styleLabel(flow.styleId)));
+
+        addFlowExportControls(content);
         LinearLayout auditionRow = flowRow();
         Button audition = secondaryButton("▶ 試聴しながら口パク確認");
         audition.setTextSize(13);
@@ -9307,18 +9518,15 @@ public class MainActivity extends Activity {
         audition.setEnabled(!tracks.isEmpty());
         audition.setOnClickListener(v -> onPlayButton());
         auditionRow.addView(audition, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         content.addView(auditionRow);
     }
 
     // ---- step 4: 投稿
     private void buildFlowStepPost(LinearLayout content) {
-        flowPreviewView = new ImageView(this);
-        flowPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        flowPreviewView.setBackgroundColor(theme().panel);
-        flowPreviewView.setContentDescription("サムネイルプレビュー");
-        content.addView(flowPreviewView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        content.addView(flowPreviewContainer("サムネイルプレビュー"),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         updateFlowPreview();
 
         EditText post = flowTextInput("投稿文", UtaiteFlow.postText(titleText),
@@ -9335,17 +9543,17 @@ public class MainActivity extends Activity {
         copy.setSingleLine(true);
         copy.setOnClickListener(v -> copyToClipboard("投稿文",
                 post.getText().toString()));
-        row1.addView(copy, flowWeightLp(46, true));
+        row1.addView(copy, flowWeightLp(52, true));
         Button thumb = secondaryButton("サムネイル保存");
         thumb.setTextSize(13);
         thumb.setSingleLine(true);
         thumb.setOnClickListener(v -> saveFlowThumbnail(true));
-        row1.addView(thumb, flowWeightLp(46, false));
+        row1.addView(thumb, flowWeightLp(52, false));
         content.addView(row1);
 
         Button shareAll = primaryButton(lastVideoUri == null
                 ? "先に動画を書き出す" : "動画＋サムネ＋投稿文を共有");
-        shareAll.setTextSize(15);
+        shareAll.setTextSize(16);
         shareAll.setSingleLine(true);
         shareAll.setOnClickListener(v -> {
             if (lastVideoUri == null) {
@@ -9357,7 +9565,7 @@ public class MainActivity extends Activity {
         });
         LinearLayout shareRow = flowRow();
         shareRow.addView(shareAll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
         content.addView(shareRow);
         content.addView(flowGuide(
                 "共有先アプリで投稿文を貼り付けて投稿してください"));
@@ -9367,12 +9575,9 @@ public class MainActivity extends Activity {
     private View buildFlowCharacterPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        flowPreviewView = new ImageView(this);
-        flowPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        flowPreviewView.setBackgroundColor(theme().panel);
-        flowPreviewView.setContentDescription("立ち絵プレビュー");
-        page.addView(flowPreviewView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(flowPreviewContainer("立ち絵プレビュー"),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         updateFlowPreview();
 
         LinearLayout pickRow = flowRow();
@@ -9381,12 +9586,12 @@ public class MainActivity extends Activity {
         pick.setTextSize(13);
         pick.setSingleLine(true);
         pick.setOnClickListener(v -> pickFlowImage(REQ_FLOW_CHARACTER));
-        pickRow.addView(pick, flowWeightLp(46, true));
-        Button demoChar = secondaryButton("デモ立ち絵");
+        pickRow.addView(pick, flowWeightLp(48, true));
+        Button demoChar = secondaryButton("デモ画像");
         demoChar.setTextSize(13);
         demoChar.setSingleLine(true);
         demoChar.setOnClickListener(v -> setFlowDemoCharacter());
-        pickRow.addView(demoChar, flowWeightLp(46, false));
+        pickRow.addView(demoChar, flowWeightLp(48, false));
         Button none = secondaryButton(flow.characterOn
                 ? "なしにする" : "使う");
         none.setTextSize(13);
@@ -9396,7 +9601,7 @@ public class MainActivity extends Activity {
             markDirty();
             refreshFlowPanel();
         });
-        pickRow.addView(none, flowWeightLp(46, false));
+        pickRow.addView(none, flowWeightLp(48, false));
         page.addView(pickRow);
 
         LinearLayout mouthRow = flowRow();
@@ -9407,7 +9612,7 @@ public class MainActivity extends Activity {
         mouth.setEnabled(flowMouthBitmaps.size() < 4);
         mouth.setContentDescription("口の開き具合の差分画像を閉じた順に追加");
         mouth.setOnClickListener(v -> pickFlowImage(REQ_FLOW_MOUTH));
-        mouthRow.addView(mouth, flowWeightLp(42, true));
+        mouthRow.addView(mouth, flowWeightLp(48, true));
         Button mouthClear = secondaryButton("口差分消去");
         mouthClear.setTextSize(12);
         mouthClear.setSingleLine(true);
@@ -9419,12 +9624,12 @@ public class MainActivity extends Activity {
             markDirty();
             refreshFlowPanel();
         });
-        mouthRow.addView(mouthClear, flowWeightLp(42, false));
+        mouthRow.addView(mouthClear, flowWeightLp(48, false));
         Button bgPick = secondaryButton("背景画像");
         bgPick.setTextSize(12);
         bgPick.setSingleLine(true);
         bgPick.setOnClickListener(v -> pickFlowImage(REQ_FLOW_BG_IMAGE));
-        mouthRow.addView(bgPick, flowWeightLp(42, false));
+        mouthRow.addView(bgPick, flowWeightLp(48, false));
         Button bgTheme = secondaryButton("image".equals(flow.bgMode)
                 ? "背景: 画像" : "背景: テーマ");
         bgTheme.setTextSize(12);
@@ -9437,7 +9642,7 @@ public class MainActivity extends Activity {
             markDirty();
             refreshFlowPanel();
         });
-        mouthRow.addView(bgTheme, flowWeightLp(42, false));
+        mouthRow.addView(bgTheme, flowWeightLp(48, false));
         page.addView(mouthRow);
 
         LinearLayout cycleRow = flowRow();
@@ -9454,7 +9659,7 @@ public class MainActivity extends Activity {
             markDirty();
             refreshFlowPanel();
         });
-        cycleRow.addView(posCycle, flowWeightLp(42, true));
+        cycleRow.addView(posCycle, flowWeightLp(48, true));
         String[] maskIds = {"none", "circle", "rect"};
         String[] maskLabels = {"透過そのまま", "円形", "矩形"};
         int maskIdx = Math.max(0, java.util.Arrays.asList(maskIds)
@@ -9468,7 +9673,7 @@ public class MainActivity extends Activity {
             markDirty();
             refreshFlowPanel();
         });
-        cycleRow.addView(maskCycle, flowWeightLp(42, false));
+        cycleRow.addView(maskCycle, flowWeightLp(48, false));
         page.addView(cycleRow);
 
         page.addView(sliderRow("立ち絵の大きさ", 40, 160,
@@ -9483,16 +9688,16 @@ public class MainActivity extends Activity {
         LinearLayout toggleRow1 = flowRow();
         toggleRow1.addView(flowToggleChip("影", flow.characterShadow,
                 () -> flow.characterShadow = !flow.characterShadow),
-                flowWeightLp(42, true));
+                flowWeightLp(48, true));
         toggleRow1.addView(flowToggleChip("縁取り", flow.characterOutline,
                 () -> flow.characterOutline = !flow.characterOutline),
-                flowWeightLp(42, false));
+                flowWeightLp(48, false));
         toggleRow1.addView(flowToggleChip("口パク", flow.lipSyncOn,
                 () -> flow.lipSyncOn = !flow.lipSyncOn),
-                flowWeightLp(42, false));
+                flowWeightLp(48, false));
         toggleRow1.addView(flowToggleChip("揺れ", flow.swayOn,
                 () -> flow.swayOn = !flow.swayOn),
-                flowWeightLp(42, false));
+                flowWeightLp(48, false));
         page.addView(toggleRow1);
         page.addView(flowGuide(
                 "動きは歌唱音量に連動します。無音では動きません"));
@@ -9590,7 +9795,7 @@ public class MainActivity extends Activity {
         return BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
     }
 
-    /** デモ立ち絵（口差分3枚付き）を生成して設定する。 */
+    /** デモ画像（音量差分3枚付き）を生成して設定する。 */
     private void setFlowDemoCharacter() {
         flowMouthBitmaps.clear();
         flow.mouthFiles.clear();
@@ -9607,110 +9812,176 @@ public class MainActivity extends Activity {
         markDirty();
         saveCurrentProjectAsync(true, null);
         refreshFlowPanel();
-        toast("デモ立ち絵を設定しました");
+        toast("デモ画像を設定しました");
     }
 
-    private Bitmap drawDemoCharacter(int mouth) {
+    /**
+     * デモ画像: 人物ではなくコンデンサーマイクの汎用モチーフ。
+     * level（0..2）は音量差分で、波形リングと発光の大きさが変わる。
+     */
+    private Bitmap drawDemoCharacter(int level) {
         int w = 720;
         int h = 1080;
+        float cx = w / 2f;
+        float cy = 340f;
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        // 体（ジャケット）
-        paint.setColor(Color.rgb(38, 38, 44));
-        android.graphics.Path body = new android.graphics.Path();
-        body.moveTo(w * 0.16f, h);
-        body.lineTo(w * 0.24f, h * 0.66f);
-        body.lineTo(w * 0.40f, h * 0.58f);
-        body.lineTo(w * 0.60f, h * 0.58f);
-        body.lineTo(w * 0.76f, h * 0.66f);
-        body.lineTo(w * 0.84f, h);
-        body.close();
-        canvas.drawPath(body, paint);
-        // シャツとアクセント
-        paint.setColor(Color.rgb(244, 244, 246));
-        android.graphics.Path shirt = new android.graphics.Path();
-        shirt.moveTo(w * 0.40f, h * 0.58f);
-        shirt.lineTo(w * 0.60f, h * 0.58f);
-        shirt.lineTo(w * 0.54f, h);
-        shirt.lineTo(w * 0.46f, h);
-        shirt.close();
-        canvas.drawPath(shirt, paint);
-        paint.setColor(theme().accent);
-        canvas.drawRect(w * 0.475f, h * 0.62f, w * 0.525f, h * 0.80f, paint);
-        // 首と顔
-        paint.setColor(Color.rgb(242, 205, 180));
-        canvas.drawRect(w * 0.45f, h * 0.48f, w * 0.55f, h * 0.62f, paint);
-        canvas.drawOval(new android.graphics.RectF(
-                w * 0.30f, h * 0.14f, w * 0.70f, h * 0.54f), paint);
-        // 髪（ボブ）
-        paint.setColor(Color.rgb(52, 40, 72));
-        android.graphics.Path hair = new android.graphics.Path();
-        hair.moveTo(w * 0.24f, h * 0.58f);
-        hair.cubicTo(w * 0.18f, h * 0.10f, w * 0.34f, h * 0.02f,
-                w * 0.50f, h * 0.02f);
-        hair.cubicTo(w * 0.66f, h * 0.02f, w * 0.82f, h * 0.10f,
-                w * 0.76f, h * 0.58f);
-        hair.lineTo(w * 0.68f, h * 0.58f);
-        hair.cubicTo(w * 0.70f, h * 0.30f, w * 0.66f, h * 0.20f,
-                w * 0.58f, h * 0.17f);
-        hair.lineTo(w * 0.50f, h * 0.24f);
-        hair.lineTo(w * 0.42f, h * 0.17f);
-        hair.cubicTo(w * 0.34f, h * 0.20f, w * 0.30f, h * 0.30f,
-                w * 0.32f, h * 0.58f);
-        hair.close();
-        canvas.drawPath(hair, paint);
-        // 目
-        paint.setColor(Color.rgb(30, 26, 36));
-        canvas.drawOval(new android.graphics.RectF(
-                w * 0.385f, h * 0.335f, w * 0.435f, h * 0.395f), paint);
-        canvas.drawOval(new android.graphics.RectF(
-                w * 0.565f, h * 0.335f, w * 0.615f, h * 0.395f), paint);
-        paint.setColor(Color.WHITE);
-        canvas.drawCircle(w * 0.415f, h * 0.355f, w * 0.012f, paint);
-        canvas.drawCircle(w * 0.595f, h * 0.355f, w * 0.012f, paint);
-        // 頬
-        paint.setColor(Color.argb(90, 232, 140, 160));
-        canvas.drawOval(new android.graphics.RectF(
-                w * 0.335f, h * 0.41f, w * 0.415f, h * 0.445f), paint);
-        canvas.drawOval(new android.graphics.RectF(
-                w * 0.585f, h * 0.41f, w * 0.665f, h * 0.445f), paint);
-        // 口（差分）
-        paint.setColor(Color.rgb(150, 60, 72));
-        if (mouth == 0) {
-            paint.setStrokeWidth(w * 0.012f);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            canvas.drawLine(w * 0.47f, h * 0.465f,
-                    w * 0.53f, h * 0.465f, paint);
-            paint.setStyle(Paint.Style.FILL);
-        } else if (mouth == 1) {
-            canvas.drawOval(new android.graphics.RectF(
-                    w * 0.475f, h * 0.452f, w * 0.525f, h * 0.482f), paint);
-        } else {
-            canvas.drawOval(new android.graphics.RectF(
-                    w * 0.462f, h * 0.445f, w * 0.538f, h * 0.500f), paint);
-            paint.setColor(Color.rgb(220, 120, 130));
-            canvas.drawOval(new android.graphics.RectF(
-                    w * 0.478f, h * 0.478f, w * 0.522f, h * 0.500f), paint);
-        }
-        // ヘッドホン
-        paint.setColor(Color.rgb(27, 27, 31));
+        int accent = theme().accent;
+
+        // 発光（音量で大きく濃くなる）
+        float glowR = 150f + level * 55f;
+        paint.setColor(Color.argb(16 + level * 20,
+                Color.red(accent), Color.green(accent), Color.blue(accent)));
+        canvas.drawCircle(cx, cy, glowR, paint);
+
+        // 波形リング（音量で半径・バーの長さ・濃さが増す）
         paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(w * 0.035f);
-        canvas.drawArc(new android.graphics.RectF(
-                        w * 0.22f, h * 0.04f, w * 0.78f, h * 0.46f),
-                180, 180, false, paint);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(9f);
+        paint.setColor(Color.argb(90 + level * 70,
+                Color.red(accent), Color.green(accent), Color.blue(accent)));
+        float ringBase = 190f + level * 32f;
+        for (int i = 0; i < 48; i++) {
+            double angle = Math.toRadians(i * 7.5);
+            double pattern = 0.5 + 0.5 * Math.sin(i * 2.7)
+                    + 0.3 * Math.sin(i * 0.9);
+            float barLen = 10f + level * 10f
+                    + (float) pattern * (8f + level * 10f);
+            canvas.drawLine(
+                    cx + (float) Math.cos(angle) * ringBase,
+                    cy + (float) Math.sin(angle) * ringBase,
+                    cx + (float) Math.cos(angle) * (ringBase + barLen),
+                    cy + (float) Math.sin(angle) * (ringBase + barLen),
+                    paint);
+        }
+        if (level == 2) {
+            paint.setStrokeWidth(4f);
+            paint.setColor(Color.argb(70,
+                    Color.red(accent), Color.green(accent),
+                    Color.blue(accent)));
+            float outerR = ringBase + 52f;
+            canvas.drawCircle(cx, cy, outerR, paint);
+        }
         paint.setStyle(Paint.Style.FILL);
+
+        // 音符（左右上、ニュートラルグレー）
+        paint.setColor(Color.rgb(200, 200, 205));
+        float[][] notes = {{95f, 150f, 1.0f}, {625f, 120f, 0.8f}};
+        for (float[] note : notes) {
+            float nx = note[0];
+            float ny = note[1];
+            float ns = note[2];
+            canvas.drawOval(new android.graphics.RectF(
+                    nx - 26f * ns, ny - 16f * ns,
+                    nx + 26f * ns, ny + 16f * ns), paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(9f * ns);
+            canvas.drawLine(nx + 24f * ns, ny - 4f * ns,
+                    nx + 24f * ns, ny - 92f * ns, paint);
+            paint.setStyle(Paint.Style.FILL);
+            android.graphics.Path flag = new android.graphics.Path();
+            flag.moveTo(nx + 24f * ns, ny - 92f * ns);
+            flag.lineTo(nx + 62f * ns, ny - 72f * ns);
+            flag.lineTo(nx + 24f * ns, ny - 48f * ns);
+            flag.close();
+            canvas.drawPath(flag, paint);
+        }
+
+        // スタンド
+        paint.setColor(Color.rgb(70, 70, 78));
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(26f);
+        canvas.drawLine(cx, 700f, cx, 960f, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.rgb(40, 40, 46));
+        canvas.drawOval(new android.graphics.RectF(
+                cx - 170f, 940f, cx + 170f, 1000f), paint);
+        paint.setColor(Color.rgb(58, 58, 66));
+        canvas.drawOval(new android.graphics.RectF(
+                cx - 170f, 940f, cx + 170f, 985f), paint);
+
+        // ショックマウント外輪
+        paint.setColor(Color.rgb(90, 90, 100));
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(16f);
+        canvas.drawOval(new android.graphics.RectF(
+                cx - 165f, 430f, cx + 165f, 720f), paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        // マイク本体
+        paint.setColor(Color.rgb(42, 42, 48));
         canvas.drawRoundRect(new android.graphics.RectF(
-                        w * 0.20f, h * 0.30f, w * 0.30f, h * 0.46f),
-                w * 0.03f, w * 0.03f, paint);
+                        cx - 95f, 170f, cx + 95f, 660f),
+                90f, 90f, paint);
+        // グリル
+        paint.setColor(Color.rgb(66, 66, 74));
         canvas.drawRoundRect(new android.graphics.RectF(
-                        w * 0.70f, h * 0.30f, w * 0.80f, h * 0.46f),
-                w * 0.03f, w * 0.03f, paint);
-        paint.setColor(theme().accent);
-        canvas.drawCircle(w * 0.25f, h * 0.38f, w * 0.028f, paint);
-        canvas.drawCircle(w * 0.75f, h * 0.38f, w * 0.028f, paint);
+                        cx - 95f, 170f, cx + 95f, 430f),
+                90f, 90f, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(5f);
+        paint.setColor(Color.rgb(120, 120, 130));
+        for (int yy = 205; yy <= 425; yy += 26) {
+            canvas.drawLine(cx - 82f, yy, cx + 82f, yy, paint);
+        }
+        paint.setStrokeWidth(4f);
+        paint.setColor(Color.argb(160, 100, 100, 110));
+        for (int xx = -60; xx <= 60; xx += 30) {
+            canvas.drawLine(cx + xx, 185f, cx + xx, 420f, paint);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        // アクセント帯とLED（テーマaccentはここだけ）
+        paint.setColor(accent);
+        canvas.drawRect(cx - 95f, 430f, cx + 95f, 452f, paint);
+        canvas.drawCircle(cx, 516f, 11f, paint);
+        paint.setColor(Color.rgb(140, 140, 150));
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(5f);
+        canvas.drawRoundRect(new android.graphics.RectF(
+                        cx - 45f, 555f, cx + 45f, 600f),
+                12f, 12f, paint);
+
+        // ショックマウントの弾性バンド（本体の手前）
+        paint.setColor(Color.rgb(150, 150, 160));
+        paint.setStrokeWidth(7f);
+        float[][] bands = {
+                {-150f, 480f, -95f, 540f}, {150f, 480f, 95f, 540f},
+                {-150f, 670f, -95f, 610f}, {150f, 670f, 95f, 610f}};
+        for (float[] band : bands) {
+            canvas.drawLine(cx + band[0], band[1],
+                    cx + band[2], band[3], paint);
+        }
+
+        // ポップガード（左下、グースネック付き）
+        float px = 190f;
+        float py = 600f;
+        float pr = 105f;
+        paint.setColor(Color.rgb(80, 80, 90));
+        paint.setStrokeWidth(12f);
+        android.graphics.Path neck = new android.graphics.Path();
+        neck.moveTo(255f, 680f);
+        neck.lineTo(300f, 800f);
+        neck.lineTo(cx, 860f);
+        canvas.drawPath(neck, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Color.argb(26, 255, 255, 255));
+        canvas.drawCircle(px, py, pr, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3f);
+        paint.setColor(Color.argb(70, 200, 200, 205));
+        for (int off = -75; off <= 75; off += 25) {
+            float chord = (float) Math.sqrt(
+                    Math.max(0f, pr * pr - off * off)) - 8f;
+            canvas.drawLine(px + off, py - chord,
+                    px + off, py + chord, paint);
+            canvas.drawLine(px - chord, py + off,
+                    px + chord, py + off, paint);
+        }
+        paint.setStrokeWidth(14f);
+        paint.setColor(Color.rgb(30, 30, 34));
+        canvas.drawCircle(px, py, pr, paint);
+        paint.setStyle(Paint.Style.FILL);
         return bmp;
     }
 

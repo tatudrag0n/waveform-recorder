@@ -12,6 +12,14 @@
  * style-matched thumbnails. drawVideoFrame is shared by preview,
  * thumbnail and export so what you preview is what you export.
  * Motion is audio-driven only (vocal level + beat); no idle animation.
+ *
+ * v0.2.1: lyric subtitles are sized from screen width (not the short
+ * edge), auto-fit to at most 2 wrapped lines at the largest readable
+ * size, drawn bold with a dark outline over a bottom gradient, with
+ * the next line small and faint below. Portrait keeps the subtitle
+ * block in the lower quarter, clear of Shorts title/button UI.
+ * Each style has a distinct silhouette so thumbnails are tellable
+ * apart. Layout math lives in subtitleLayout.ts (unit-tested).
  */
 import { renderMix, ensureAnalysis } from "./engine";
 import { computeMinMaxPeaks } from "../dsp/pitchAnalysis";
@@ -21,6 +29,10 @@ import {
   normalizeUtaite, parseLyrics, videoThemeOf, voicedSpans,
   type UtaiteState, type VideoAspect, type VideoStyleId, type LyricCue,
 } from "./utaite";
+import {
+  layoutLyric, layoutNextLine, subtitleMetrics,
+  type LyricLayout, type MeasureFn, type SubtitleKind,
+} from "./subtitleLayout";
 
 export type VideoStyle = VideoStyleId;
 
@@ -162,6 +174,53 @@ function wrapText(g: G, text: string, maxW: number): string[] {
   return lines.slice(0, 3);
 }
 
+/** 字幕レイアウト用の実測関数（太字で測る）。 */
+function lyricMeasure(g: G): MeasureFn {
+  return (text, size) => {
+    g.font = `800 ${size}px ${FONT}`;
+    return g.measureText(text).width;
+  };
+}
+
+/** 太い縁取り＋影付きで1行描く。背景に埋もれない字幕の基本形。 */
+function drawOutlinedLine(
+  g: G, text: string, cx: number, baselineY: number, size: number,
+  fill: string, alpha = 1,
+) {
+  g.save();
+  g.globalAlpha = alpha;
+  g.font = `800 ${size}px ${FONT}`;
+  g.textAlign = "center";
+  g.textBaseline = "alphabetic";
+  g.lineJoin = "round";
+  g.miterLimit = 2;
+  g.shadowColor = "rgba(0,0,0,0.55)";
+  g.shadowBlur = size * 0.14;
+  g.shadowOffsetY = size * 0.045;
+  g.strokeStyle = "rgba(8,8,12,0.92)";
+  g.lineWidth = Math.max(2, size * 0.12); // 縁取りは文字サイズの8-14%
+  g.strokeText(text, cx, baselineY);
+  g.shadowColor = "transparent";
+  g.shadowBlur = 0;
+  g.shadowOffsetY = 0;
+  g.fillStyle = fill;
+  g.fillText(text, cx, baselineY);
+  g.restore();
+  g.textAlign = "left";
+}
+
+/** 字幕ブロック背後の帯グラデーション（ブロック周辺だけ暗く落とす）。 */
+function drawBottomGradient(f: FrameCtx, topY: number, bottomY: number) {
+  const { g, w } = f;
+  const grad = g.createLinearGradient(0, topY, 0, bottomY);
+  grad.addColorStop(0, "rgba(8,8,12,0)");
+  grad.addColorStop(0.30, "rgba(8,8,12,0.46)");
+  grad.addColorStop(0.62, "rgba(8,8,12,0.55)");
+  grad.addColorStop(1, "rgba(8,8,12,0)");
+  g.fillStyle = grad;
+  g.fillRect(0, topY, w, bottomY - topY);
+}
+
 function drawCover(g: G, img: HTMLImageElement, x: number, y: number, w: number, h: number) {
   const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
   const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
@@ -206,53 +265,88 @@ function drawTitle(f: FrameCtx, align: "left" | "center" = "left") {
   const { g, w, h, scene, theme } = f;
   const colors = textColors(f);
   const unit = Math.min(w, h);
-  const size = fitFontSize(g, scene.title, w * 0.86, unit * 0.062, 800);
+  const portrait = h > w;
+  // 縦は上部UI（12-15%）を避けて15%より下、曲名は画面高3.5-6%
+  const size = fitFontSize(g, scene.title, w * (portrait ? 0.74 : 0.84),
+    portrait ? h * 0.042 : h * 0.045, 800);
+  const x = align === "center" ? w * (portrait ? 0.45 : 0.5) : w * (portrait ? 0.07 : 0.055);
+  const topY = h * (portrait ? 0.155 : 0.05);
+  g.save();
+  if (f.images.bg) {
+    g.shadowColor = "rgba(0,0,0,0.6)";
+    g.shadowBlur = size * 0.18;
+    g.shadowOffsetY = 2;
+  }
   g.font = `800 ${size}px ${FONT}`;
   g.fillStyle = colors.main;
   g.textAlign = align;
   g.textBaseline = "alphabetic";
-  const x = align === "center" ? w / 2 : w * 0.06;
-  g.fillText(scene.title, x, h * 0.085 + size * 0.4);
-  g.font = `700 ${Math.round(unit * 0.026)}px ${FONT}`;
+  g.fillText(scene.title, x, topY + size);
+  g.font = `700 ${Math.round(size * 0.58)}px ${FONT}`;
   g.fillStyle = theme.accent;
-  g.fillText("歌ってみた · utAIte WR-25", x, h * 0.085 + size * 0.4 + unit * 0.045);
+  g.fillText("歌ってみた · utAIte WR-25", x, topY + size + size * 0.85);
+  g.restore();
   g.textAlign = "left";
 }
 
 function drawProgress(f: FrameCtx) {
   const { g, w, h, t, scene, theme } = f;
+  if (h > w) return; // 縦はプラットフォーム側の進行表示と重なるため出さない
   const ratio = Math.max(0, Math.min(1, t / scene.duration));
+  const barH = Math.max(4, Math.min(w, h) * 0.008);
   g.fillStyle = "rgba(127,127,140,0.35)";
-  g.fillRect(0, h - 6, w, 6);
+  g.fillRect(0, h - barH, w, barH);
   g.fillStyle = theme.accent;
-  g.fillRect(0, h - 6, w * ratio, 6);
+  g.fillRect(0, h - barH, w * ratio, barH);
 }
 
-function drawSubtitle(f: FrameCtx, bottomRatio = 0.94) {
-  const { g, w, h, t, scene, theme } = f;
+interface SubtitleOpts {
+  kind?: SubtitleKind;
+  /** 中心X（既定は画面中央） */
+  cx?: number;
+  maxWidth?: number;
+  /** ブロック下端Y（既定は画面比ごとの安全位置） */
+  bottomY?: number;
+  gradient?: boolean;
+}
+
+/**
+ * 現在行を大きく（最大2行折り返し・縁取り）、次行を小さく薄く下に。
+ * プレビューと書き出しで同一描画のため大きさ・配置は一致する。
+ * 戻り値はブロック上端Y（立ち絵の占有計算に使える）。
+ */
+function drawSubtitle(f: FrameCtx, opts: SubtitleOpts = {}): number {
+  const { g, w, h, t, scene } = f;
+  const kind = opts.kind ?? "subtitle";
+  const m = subtitleMetrics(w, h, kind);
+  const maxWidth = opts.maxWidth ?? m.maxWidth;
+  const cx = opts.cx ?? w * m.cxRatio;
+  const bottomY = opts.bottomY ?? h * m.bottomRatio;
   const { index } = cueAt(scene.cues, t);
   const cue = scene.cues[index];
-  if (!cue || t < cue.start - 0.05) return;
-  const unit = Math.min(w, h);
-  const base = unit * 0.052;
-  const size = fitFontSize(g, cue.text, w * 0.88, base, 800);
-  g.font = `800 ${size}px ${FONT}`;
-  const lines = wrapText(g, cue.text, w * 0.88);
-  const lineH = size * 1.25;
-  const boxH = lines.length * lineH + size * 0.55;
-  const boxY = h * bottomRatio - boxH;
-  const boxW = Math.min(w * 0.94, Math.max(...lines.map((l) => g.measureText(l).width)) + size * 1.1);
-  g.fillStyle = "rgba(12,12,16,0.72)";
-  roundRect(g, (w - boxW) / 2, boxY, boxW, boxH, 10);
-  g.fill();
-  g.fillStyle = theme.accent;
-  g.fillRect((w - boxW) / 2, boxY, 5, boxH);
-  g.fillStyle = "#FFFFFF";
-  g.textAlign = "center";
-  lines.forEach((line, i) => {
-    g.fillText(line, w / 2, boxY + size * 0.32 + lineH * (i + 0.78));
+  const next = scene.cues[index + 1];
+  if (!cue || t < cue.start - 0.05 || !cue.text.trim()) return bottomY;
+  const measure = lyricMeasure(g);
+  const cur = layoutLyric(cue.text, measure, {
+    maxWidth, capSize: m.capSize, minSize: m.minSize, maxLines: 2,
   });
-  g.textAlign = "left";
+  const nextLayout = next && next.text.trim()
+    ? layoutNextLine(next.text, measure, w, h, kind, cur.fontSize)
+    : null;
+  const gap = nextLayout ? cur.fontSize * 0.34 : 0;
+  const blockH = cur.blockHeight + gap + (nextLayout?.blockHeight ?? 0);
+  const topY = bottomY - blockH;
+  if (opts.gradient !== false) drawBottomGradient(f, topY - cur.fontSize * 1.2, bottomY + cur.fontSize * 1.7);
+  cur.lines.forEach((line, i) => {
+    const baseline = topY + cur.lineHeight * i + cur.fontSize * 0.92;
+    drawOutlinedLine(g, line.text, cx, baseline, cur.fontSize, "#FFFFFF");
+  });
+  if (nextLayout) {
+    const baseline = topY + cur.blockHeight + gap + nextLayout.fontSize * 0.92;
+    drawOutlinedLine(g, nextLayout.lines[0].text, cx, baseline, nextLayout.fontSize,
+      "rgba(255,255,255,0.85)", 0.55);
+  }
+  return topY;
 }
 
 function drawWaveBars(
@@ -346,14 +440,23 @@ function drawCharacter(
   g.restore();
 }
 
-function characterBox(f: FrameCtx, areaBottom = 0.88): { cx: number; bottom: number; maxW: number; maxH: number } {
+/**
+ * 立ち絵の占有。縦は画面高さの約2/3を占めて字幕帯の上で止まる。
+ * 横は高さ基準で大きく、正方形は字幕帯を避ける。
+ */
+function characterBox(f: FrameCtx): { cx: number; bottom: number; maxW: number; maxH: number } {
   const { w, h, state } = f;
   const ch = state.character;
   const s = ch.scale / 0.78;
-  const maxH = Math.min(h * 0.92, h * 0.64 * s);
-  const maxW = Math.min(w * 0.96, w * 0.82 * s);
+  const portrait = h > w;
+  // 立ち絵高さ: 縦45-70%・横70-95%（分析の定番占有率）
+  const baseMaxH = portrait ? h * 0.56 : h === w ? h * 0.66 : h * 0.88;
+  const baseMaxW = portrait ? w * 0.90 : h === w ? w * 0.80 : w * 0.58;
+  const maxH = Math.min(h * 0.94, baseMaxH * s);
+  const maxW = Math.min(w * 0.98, baseMaxW * s);
   const cx = ch.position === "left" ? w * 0.30 : ch.position === "right" ? w * 0.70 : w / 2;
-  const bottom = ch.position === "bottom" ? h * 1.0 : h * areaBottom;
+  const defaultBottom = portrait ? h * 0.78 : h === w ? h * 0.86 : h * 0.97;
+  const bottom = ch.position === "bottom" ? h * 1.0 : defaultBottom;
   return { cx, bottom, maxW, maxH };
 }
 
@@ -362,17 +465,47 @@ function drawNoCharacterHint(f: FrameCtx) {
   const colors = textColors(f);
   const unit = Math.min(w, h);
   g.strokeStyle = colors.muted;
-  g.setLineDash([8, 8]);
-  g.lineWidth = 2;
-  const bw = w * 0.52, bh = h * 0.42;
-  roundRect(g, (w - bw) / 2, h * 0.26, bw, bh, 12);
+  g.setLineDash([10, 8]);
+  g.lineWidth = 2.5;
+  const bw = Math.min(w * 0.62, h * 0.5), bh = h * 0.40;
+  const hintY = h * (h > w ? 0.24 : 0.20);
+  roundRect(g, (w - bw) / 2, hintY, bw, bh, 14);
   g.stroke();
   g.setLineDash([]);
   g.fillStyle = colors.muted;
-  g.font = `700 ${Math.round(unit * 0.034)}px ${FONT}`;
+  g.font = `700 ${Math.round(Math.min(w * 0.042, h * 0.036))}px ${FONT}`;
   g.textAlign = "center";
-  g.fillText("立ち絵を設定するとここに出ます", w / 2, h * 0.26 + bh / 2);
+  g.fillText("立ち絵を設定すると", w / 2, hintY + bh / 2 - unit * 0.02);
+  g.fillText("ここに大きく出ます", w / 2, hintY + bh / 2 + unit * 0.035);
   g.textAlign = "left";
+}
+
+/** 波形スタイルの隅アバター（円形・右上）。主役は波形であることが分かる配置。 */
+function drawCornerAvatar(f: FrameCtx) {
+  const { w, h, theme } = f;
+  if (!f.images.character) return;
+  const d = Math.min(w, h) * 0.20;
+  const cx = w - d / 2 - w * (h > w ? 0.10 : 0.045);
+  const bottom = h * (h > w ? 0.17 : 0.07) + d;
+  const avatarCtx: FrameCtx = {
+    ...f,
+    state: {
+      ...f.state,
+      character: { ...f.state.character, mask: "circle", outline: false, shadow: false, sway: false },
+    },
+  };
+  drawCharacter(avatarCtx, { cx, bottom, maxW: d, maxH: d });
+  g_ring(f, cx, bottom - d / 2, d / 2, theme.accent);
+}
+function g_ring(f: FrameCtx, cx: number, cy: number, r: number, color: string) {
+  const { g } = f;
+  g.save();
+  g.strokeStyle = color;
+  g.lineWidth = Math.max(3, r * 0.05);
+  g.beginPath();
+  g.arc(cx, cy, r, 0, Math.PI * 2);
+  g.stroke();
+  g.restore();
 }
 
 export function drawVideoFrame(
@@ -388,165 +521,300 @@ export function drawVideoFrame(
   const { theme } = f;
   const colors = textColors(f);
   const unit = Math.min(w, h);
+  const portrait = h > w;
   drawBackground(f);
 
   switch (state.videoStyle) {
     case "character": {
-      drawTitle(f);
+      // 立ち絵が主役。タイトルは小さく左上、字幕は下部1/4に大きく。
       if (images.character) drawCharacter(f, characterBox(f));
       else drawNoCharacterHint(f);
+      drawTitle(f);
       drawSubtitle(f);
       break;
     }
     case "waveform": {
+      // 波形が主役。中央に大きく張り、立ち絵は右上の円アバターだけ。
       drawTitle(f);
-      if (images.character) {
-        drawCharacter(f, { ...characterBox(f, 0.62), maxH: h * 0.34, maxW: w * 0.6 });
-      }
-      drawWaveBars(f, scene.peaks, w * 0.05, h * 0.60, w * 0.9, h * 0.16,
-        theme.accent, "rgba(127,127,140,0.45)");
+      drawCornerAvatar(f);
+      const midY = portrait ? h * 0.44 : h * 0.50;
+      // 波形の動く高さは合計で画面高10-18%に抑える
+      const amp = portrait ? h * 0.07 : h * 0.08;
+      g.strokeStyle = "rgba(127,127,140,0.4)";
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(portrait ? w * 0.08 : w * 0.04, midY);
+      g.lineTo(portrait ? w * 0.82 : w * 0.96, midY);
+      g.stroke();
+      drawWaveBars(f, scene.peaks, portrait ? w * 0.08 : w * 0.04, midY,
+        portrait ? w * 0.74 : w * 0.92, amp,
+        theme.accent, "rgba(127,127,140,0.42)");
       drawSubtitle(f);
       break;
     }
     case "tracks": {
+      // レーンパネルが画面を占める。色付きパネル＋名前チップで判別できる。
       drawTitle(f);
       const lanes = Math.max(1, scene.trackPeaks.length);
-      const top = h * 0.20, laneH = (h * 0.58) / lanes;
+      const top = h * (portrait ? 0.24 : 0.17);
+      const bottom = h * (portrait ? 0.57 : 0.72);
+      const gap = unit * 0.016;
+      const laneH = (bottom - top - gap * (lanes - 1)) / lanes;
       scene.trackPeaks.forEach((tp, li) => {
-        const midY = top + laneH * (li + 0.5);
-        g.fillStyle = colors.muted;
-        g.font = `700 ${Math.round(unit * 0.028)}px ${FONT}`;
-        g.fillText(tp.name, w * 0.06, midY - laneH * 0.30);
+        const y = top + li * (laneH + gap);
+        g.save();
+        roundRect(g, w * 0.045, y, w * 0.91, laneH, unit * 0.018);
+        g.fillStyle = tp.color + "2E";
+        g.fill();
+        g.strokeStyle = tp.color + "88";
+        g.lineWidth = 2;
+        g.stroke();
+        g.clip();
         if (tp.peaks.length) {
-          drawWaveBars(f, tp.peaks, w * 0.06, midY + laneH * 0.08, w * 0.88, laneH * 0.30,
-            tp.color, "rgba(127,127,140,0.4)");
+          drawWaveBars(f, tp.peaks, w * 0.06, y + laneH * 0.58, w * 0.88, laneH * 0.34,
+            tp.color, "rgba(127,127,140,0.45)");
         }
+        g.restore();
+        const chipSize = Math.round(Math.max(20, Math.min(w * 0.042, laneH * 0.30)));
+        g.font = `800 ${chipSize}px ${FONT}`;
+        const chipW = g.measureText(tp.name).width + chipSize * 1.1;
+        g.fillStyle = tp.color;
+        roundRect(g, w * 0.06, y + laneH * 0.10, chipW, chipSize * 1.55, chipSize * 0.4);
+        g.fill();
+        g.fillStyle = "#FFFFFF";
+        g.textAlign = "center";
+        g.fillText(tp.name, w * 0.06 + chipW / 2, y + laneH * 0.10 + chipSize * 1.14);
+        g.textAlign = "left";
       });
       drawSubtitle(f);
       break;
     }
     case "karaoke": {
-      drawTitle(f, "center");
-      if (images.character) {
-        drawCharacter(f, { cx: w / 2, bottom: h * 0.52, maxW: w * 0.62, maxH: h * 0.34 });
+      // 暗いステージ＋アクセント枠＋色変わり字幕が主役。
+      g.fillStyle = theme.panel;
+      g.fillRect(0, 0, w, h);
+      if (images.bg) {
+        g.save();
+        g.globalAlpha = 0.35;
+        drawCover(g, images.bg, 0, 0, w, h);
+        g.restore();
+        g.fillStyle = "rgba(8,8,12,0.45)";
+        g.fillRect(0, 0, w, h);
       }
+      const spot = g.createRadialGradient(w / 2, h * 0.30, unit * 0.05, w / 2, h * 0.30, unit * 0.85);
+      spot.addColorStop(0, theme.accent + "3D");
+      spot.addColorStop(1, theme.accent + "00");
+      g.fillStyle = spot;
+      g.fillRect(0, 0, w, h);
+      const inset = unit * 0.028;
+      g.strokeStyle = theme.accent;
+      g.lineWidth = Math.max(4, unit * 0.011);
+      roundRect(g, inset, inset, w - inset * 2, h - inset * 2, unit * 0.02);
+      g.stroke();
+
+      const hasChar = !!images.character;
+      if (hasChar) {
+        drawCharacter(f, {
+          cx: w / 2,
+          bottom: portrait ? h * 0.44 : h * 0.52,
+          maxW: portrait ? w * 0.60 : w * 0.42,
+          maxH: portrait ? h * 0.25 : h * 0.40,
+        });
+      }
+      // タイトルは枠内の上部中央に白で
+      const titleSize = fitFontSize(g, scene.title, w * 0.8, Math.min(w * 0.058, h * 0.045), 800);
+      drawOutlinedLine(g, scene.title, w * (portrait ? 0.45 : 0.5),
+        h * (portrait ? 0.165 : 0.10) + titleSize * 0.4,
+        titleSize, "#FFFFFF");
+
       const { index, progress } = cueAt(scene.cues, t);
       const cue = scene.cues[index];
       const next = scene.cues[index + 1];
-      const cy = images.character ? h * 0.66 : h * 0.48;
-      if (cue && t >= cue.start - 0.05) {
-        const size = fitFontSize(g, cue.text, w * 0.9, unit * 0.07, 800);
-        g.font = `800 ${size}px ${FONT}`;
-        const textW = g.measureText(cue.text).width;
-        const x0 = (w - textW) / 2;
-        g.fillStyle = colors.muted;
-        g.textAlign = "left";
-        g.fillText(cue.text, x0, cy);
-        // 歌った部分だけアクセント色に変える。
-        g.save();
-        g.beginPath();
-        g.rect(x0 - 2, cy - size * 1.2, textW * progress + 2, size * 1.6);
-        g.clip();
-        g.fillStyle = theme.accent;
-        g.fillText(cue.text, x0, cy);
-        g.restore();
+      const m = subtitleMetrics(w, h, "karaoke");
+      const measure = lyricMeasure(g);
+      const blockBottom = portrait ? h * 0.70 : h * 0.84;
+      if (cue && t >= cue.start - 0.05 && cue.text.trim()) {
+        const cur: LyricLayout = layoutLyric(cue.text, measure, {
+          maxWidth: m.maxWidth, capSize: m.capSize, minSize: m.minSize, maxLines: 2,
+        });
+        const nextLayout = next && next.text.trim()
+          ? layoutNextLine(next.text, measure, w, h, "karaoke", cur.fontSize)
+          : null;
+        const gap = nextLayout ? cur.fontSize * 0.36 : 0;
+        const blockH = cur.blockHeight + gap + (nextLayout?.blockHeight ?? 0);
+        const topY = blockBottom - blockH;
+        // 歌った文字数（行内進捗の割り当て用）
+        const totalChars = Math.max(1, [...cue.text.trim()].length);
+        const sungChars = progress * totalChars;
+        cur.lines.forEach((line, i) => {
+          const baseline = topY + cur.lineHeight * i + cur.fontSize * 0.92;
+          // 未唱部分は白、歌った部分は琥珀色にワイプする
+          drawOutlinedLine(g, line.text, w * m.cxRatio, baseline, cur.fontSize, "#FFFFFF");
+          const lineChars = Math.max(1, line.endChar - line.startChar);
+          const lineProgress = Math.max(0, Math.min(1, (sungChars - line.startChar) / lineChars));
+          if (lineProgress > 0) {
+            const x0 = w * m.cxRatio - line.width / 2;
+            g.save();
+            g.beginPath();
+            g.rect(x0 - cur.fontSize * 0.12, baseline - cur.fontSize * 1.15,
+              line.width * lineProgress + cur.fontSize * 0.12, cur.fontSize * 1.5);
+            g.clip();
+            drawOutlinedLine(g, line.text, w * m.cxRatio, baseline, cur.fontSize, "#FFC400");
+            g.restore();
+          }
+        });
+        if (nextLayout) {
+          const baseline = topY + cur.blockHeight + gap + nextLayout.fontSize * 0.92;
+          drawOutlinedLine(g, nextLayout.lines[0].text, w * m.cxRatio, baseline,
+            nextLayout.fontSize, "rgba(255,255,255,0.85)", 0.55);
+        }
       } else {
-        g.fillStyle = colors.muted;
-        g.font = `700 ${Math.round(unit * 0.04)}px ${FONT}`;
-        g.textAlign = "center";
-        g.fillText(scene.cues.length ? "♪" : "歌詞を入れるとカラオケ字幕になります", w / 2, cy);
-        g.textAlign = "left";
+        const size = Math.round(Math.min(w * 0.055, h * 0.045));
+        drawOutlinedLine(g,
+          scene.cues.length ? "♪" : "歌詞を入れるとカラオケ字幕になります",
+          w * m.cxRatio, blockBottom - size, size, "rgba(255,255,255,0.85)", 0.85);
       }
-      if (next) {
-        const size = fitFontSize(g, next.text, w * 0.86, unit * 0.042, 700);
-        g.font = `700 ${size}px ${FONT}`;
-        g.fillStyle = colors.muted;
-        g.textAlign = "center";
-        g.fillText(next.text, w / 2, cy + unit * 0.085);
-        g.textAlign = "left";
-      }
-      drawWaveBars(f, scene.peaks, w * 0.05, h * 0.90, w * 0.9, h * 0.035,
-        theme.accent, "rgba(127,127,140,0.4)");
+      if (!portrait) drawWaveBars(f, scene.peaks, w * 0.07, h * 0.925, w * 0.86, h * 0.032,
+        theme.accent, "rgba(255,255,255,0.30)");
       break;
     }
     case "lyrics": {
+      // 歌詞だけが主役。現在行を画面中央に最大級で、前後行は薄く。
       drawTitle(f, "center");
       const { index } = cueAt(scene.cues, t);
       const prev = scene.cues[index - 1];
       const cue = scene.cues[index];
       const next = scene.cues[index + 1];
-      g.textAlign = "center";
-      if (prev) {
-        g.fillStyle = colors.muted;
-        g.font = `600 ${Math.round(unit * 0.038)}px ${FONT}`;
-        g.fillText(prev.text, w / 2, h * 0.40);
-      }
-      if (cue && t >= cue.start - 0.05) {
-        const size = fitFontSize(g, cue.text, w * 0.9, unit * 0.075, 800);
-        g.font = `800 ${size}px ${FONT}`;
-        g.fillStyle = colors.main;
-        const lines = wrapText(g, cue.text, w * 0.9);
-        lines.forEach((line, i) => g.fillText(line, w / 2, h * 0.52 + i * size * 1.3));
+      const m = subtitleMetrics(w, h, "lyrics");
+      const measure = lyricMeasure(g);
+      const centerY = portrait ? h * 0.50 : h * 0.52;
+      if (cue && t >= cue.start - 0.05 && cue.text.trim()) {
+        const cur = layoutLyric(cue.text, measure, {
+          maxWidth: m.maxWidth, capSize: m.capSize, minSize: m.minSize, maxLines: 2,
+        });
+        const topY = centerY - cur.blockHeight / 2;
+        if (prev && prev.text.trim()) {
+          const p = layoutNextLine(prev.text, measure, w, h, "lyrics", cur.fontSize);
+          drawOutlinedLine(g, p.lines[0].text, w * m.cxRatio,
+            topY - cur.fontSize * 0.55, p.fontSize, colors.muted, 0.5);
+        }
+        cur.lines.forEach((line, i) => {
+          const baseline = topY + cur.lineHeight * i + cur.fontSize * 0.92;
+          if (images.bg) {
+            drawOutlinedLine(g, line.text, w * m.cxRatio, baseline, cur.fontSize, "#FFFFFF");
+          } else {
+            g.save();
+            g.font = `800 ${cur.fontSize}px ${FONT}`;
+            g.textAlign = "center";
+            g.fillStyle = colors.main;
+            g.fillText(line.text, w * m.cxRatio, baseline);
+            g.restore();
+            g.textAlign = "left";
+          }
+        });
         g.fillStyle = theme.accent;
-        g.fillRect(w / 2 - unit * 0.06, h * 0.52 + lines.length * size * 1.3 - size * 0.55, unit * 0.12, 5);
+        const ruleW = unit * 0.14;
+        g.fillRect(w * m.cxRatio - ruleW / 2, topY + cur.blockHeight + cur.fontSize * 0.22, ruleW, Math.max(4, unit * 0.008));
+        if (next && next.text.trim()) {
+          const n = layoutNextLine(next.text, measure, w, h, "lyrics", cur.fontSize);
+          drawOutlinedLine(g, n.lines[0].text, w * m.cxRatio,
+            topY + cur.blockHeight + cur.fontSize * 0.22 + n.fontSize * 1.7,
+            n.fontSize, colors.muted, 0.55);
+        }
       } else {
+        const size = Math.round(Math.min(w * 0.055, h * 0.045));
         g.fillStyle = colors.muted;
-        g.font = `700 ${Math.round(unit * 0.04)}px ${FONT}`;
-        g.fillText(scene.cues.length ? "♪" : "歌詞を入れるとここに出ます", w / 2, h * 0.52);
+        g.font = `700 ${size}px ${FONT}`;
+        g.textAlign = "center";
+        g.fillText(scene.cues.length ? "♪" : "歌詞を入れるとここに大きく出ます", w * m.cxRatio, centerY);
+        g.textAlign = "left";
       }
-      if (next) {
-        g.fillStyle = colors.muted;
-        g.font = `600 ${Math.round(unit * 0.038)}px ${FONT}`;
-        g.fillText(next.text, w / 2, h * 0.70);
-      }
-      g.textAlign = "left";
       break;
     }
     case "jacket": {
-      const art = Math.min(w * 0.78, h * 0.52);
-      const ax = (w - art) / 2, ay = h * 0.10;
-      g.save();
-      roundRect(g, ax, ay, art, art, art * 0.04);
-      g.clip();
-      g.fillStyle = theme.panel;
-      g.fillRect(ax, ay, art, art);
-      if (images.bg) drawCover(g, images.bg, ax, ay, art, art);
-      if (images.character) {
-        drawCharacter(f, { cx: w / 2, bottom: ay + art, maxW: art * 0.92, maxH: art * 0.94 });
-      } else if (!images.bg) {
-        const size = fitFontSize(g, scene.title, art * 0.86, art * 0.13, 800);
-        g.font = `800 ${size}px ${FONT}`;
-        g.fillStyle = "#FFFFFF";
+      // 正方形アートが主役。横画面ではアート左・情報右に分ける。
+      if (!portrait && w > h) {
+        const art = h * 0.74;
+        const ax = w * 0.055, ay = (h - art) / 2;
+        drawJacketArt(f, ax, ay, art);
+        const colX = ax + art + w * 0.05;
+        const colW = w - colX - w * 0.05;
+        const cx = colX + colW / 2;
+        const titleSize = fitFontSize(g, scene.title, colW, Math.min(w * 0.055, h * 0.085), 800);
+        g.font = `800 ${titleSize}px ${FONT}`;
+        g.fillStyle = colors.main;
         g.textAlign = "center";
-        wrapText(g, scene.title, art * 0.86).forEach((line, i) => {
-          g.fillText(line, w / 2, ay + art * 0.46 + i * size * 1.25);
+        wrapText(g, scene.title, colW).forEach((line, i) => {
+          g.fillText(line, cx, h * 0.30 + i * titleSize * 1.25);
         });
+        g.font = `700 ${Math.round(unit * 0.034)}px ${FONT}`;
         g.fillStyle = theme.accent;
-        g.font = `700 ${Math.round(art * 0.05)}px ${FONT}`;
-        g.fillText("歌ってみた", w / 2, ay + art * 0.72);
+        g.fillText("歌ってみた · utAIte WR-25", cx, h * 0.30 + titleSize * 1.25 + unit * 0.05);
         g.textAlign = "left";
+        drawWaveBars(f, scene.peaks, colX, h * 0.58, colW, h * 0.055,
+          theme.accent, "rgba(127,127,140,0.4)");
+        drawSubtitle(f, { kind: "jacket", cx, maxWidth: colW, bottomY: h * 0.92, gradient: false });
+      } else {
+        // 縦はアート上端を15%より下へ。字幕まで安全領域に収めるため幅は66%
+        const art = portrait ? w * 0.66 : Math.min(w * 0.80, h * 0.52);
+        const ax = (w - art) / 2, ay = h * (portrait ? 0.155 : 0.055);
+        drawJacketArt(f, ax, ay, art);
+        const titleSize = fitFontSize(g, scene.title, w * 0.88, portrait ? h * 0.04 : Math.min(w * 0.075, h * 0.055), 800);
+        g.font = `800 ${titleSize}px ${FONT}`;
+        g.fillStyle = colors.main;
+        g.textAlign = "center";
+        g.fillText(scene.title, w / 2, ay + art + titleSize * 1.45);
+        g.font = `700 ${Math.round(Math.min(w * 0.034, h * 0.028))}px ${FONT}`;
+        g.fillStyle = theme.accent;
+        if (!portrait) g.fillText("歌ってみた · utAIte WR-25", w / 2, ay + art + titleSize * 1.45 + unit * 0.045);
+        g.textAlign = "left";
+        if (!portrait) drawWaveBars(f, scene.peaks, w * 0.07, ay + art + titleSize * 1.45 + unit * 0.10, w * 0.86, h * 0.028,
+          theme.accent, "rgba(127,127,140,0.4)");
+        drawSubtitle(f, { kind: "jacket" });
       }
-      g.restore();
-      g.strokeStyle = theme.accent;
-      g.lineWidth = 4;
-      roundRect(g, ax, ay, art, art, art * 0.04);
-      g.stroke();
-      const titleSize = fitFontSize(g, scene.title, w * 0.88, unit * 0.058, 800);
-      g.font = `800 ${titleSize}px ${FONT}`;
-      g.fillStyle = colors.main;
-      g.textAlign = "center";
-      g.fillText(scene.title, w / 2, ay + art + titleSize * 1.5);
-      g.font = `700 ${Math.round(unit * 0.028)}px ${FONT}`;
-      g.fillStyle = theme.accent;
-      g.fillText("歌ってみた · utAIte WR-25", w / 2, ay + art + titleSize * 1.5 + unit * 0.05);
-      g.textAlign = "left";
-      drawWaveBars(f, scene.peaks, w * 0.06, h * 0.935, w * 0.88, h * 0.04,
-        theme.accent, "rgba(127,127,140,0.4)");
-      drawSubtitle(f, 0.875);
       break;
     }
   }
   drawProgress(f);
+}
+
+/** ジャケット風の正方形アート（背景画像 or 立ち絵 or 曲名タイポ）。 */
+function drawJacketArt(f: FrameCtx, ax: number, ay: number, art: number) {
+  const { g, scene, theme, images } = f;
+  g.save();
+  g.shadowColor = "rgba(0,0,0,0.45)";
+  g.shadowBlur = art * 0.045;
+  g.shadowOffsetY = art * 0.018;
+  roundRect(g, ax, ay, art, art, art * 0.035);
+  g.fillStyle = theme.panel;
+  g.fill();
+  g.restore();
+  g.save();
+  roundRect(g, ax, ay, art, art, art * 0.035);
+  g.clip();
+  g.fillStyle = theme.panel;
+  g.fillRect(ax, ay, art, art);
+  if (images.bg) drawCover(g, images.bg, ax, ay, art, art);
+  if (images.character) {
+    drawCharacter(f, { cx: ax + art / 2, bottom: ay + art, maxW: art * 0.94, maxH: art * 0.96 });
+  } else if (!images.bg) {
+    const size = fitFontSize(g, scene.title, art * 0.84, art * 0.16, 800);
+    g.font = `800 ${size}px ${FONT}`;
+    g.fillStyle = "#FFFFFF";
+    g.textAlign = "center";
+    wrapText(g, scene.title, art * 0.84).forEach((line, i) => {
+      g.fillText(line, ax + art / 2, ay + art * 0.44 + i * size * 1.25);
+    });
+    g.fillStyle = theme.accent;
+    g.font = `700 ${Math.round(art * 0.055)}px ${FONT}`;
+    g.fillText("歌ってみた", ax + art / 2, ay + art * 0.74);
+    g.textAlign = "left";
+  }
+  g.restore();
+  g.strokeStyle = theme.accent;
+  g.lineWidth = Math.max(4, art * 0.01);
+  roundRect(g, ax, ay, art, art, art * 0.035);
+  g.stroke();
 }
 
 /* ---------------- thumbnail ---------------- */
@@ -565,26 +833,31 @@ export async function renderThumbnail(
   const t = scene.cues[0] ? scene.cues[0].start + 0.4 : scene.duration * 0.3;
   // サムネイルでは字幕を出さない（曲名バンドと重なるため）。
   drawVideoFrame(g, w, h, Math.min(t, scene.duration), { ...scene, cues: [] }, state, images);
-  // 曲名を大きく重ねる（サムネイルで読める大きさ）。
-  const unit = Math.min(w, h);
-  const size = fitFontSize(g, scene.title, w * 0.9, unit * 0.105, 800);
+  // 曲名を大きく重ねる。1行の高さは画面高15-25%目安、帯は下端へ置かない
+  // （縦は中央帯、右下・左下の動画長表示と重ねない）。根拠: 分析7.7
+  const portrait = h > w;
+  const bandX = portrait ? w * 0.07 : w * 0.05;
+  const bandW = portrait ? w * 0.76 : w * 0.90;
+  const size = fitFontSize(g, scene.title, bandW * 0.92, Math.min(h * 0.20, w * 0.24), 800);
   g.font = `800 ${size}px ${FONT}`;
-  const lines = wrapText(g, scene.title, w * 0.9);
-  const bandH = lines.length * size * 1.25 + size * 1.45;
-  const bandY = h - bandH - h * 0.035;
-  g.fillStyle = "rgba(12,12,16,0.78)";
-  roundRect(g, w * 0.04, bandY, w * 0.92, bandH, 14);
+  const lines = wrapText(g, scene.title, bandW * 0.92).slice(0, 2);
+  const creditSize = Math.round(size * 0.42);
+  const bandH = lines.length * size * 1.22 + creditSize * 1.9;
+  const bandBottom = portrait ? h * 0.72 : h * 0.90;
+  const bandY = bandBottom - bandH;
+  const bandCx = bandX + bandW / 2;
+  g.fillStyle = "rgba(12,12,16,0.80)";
+  roundRect(g, bandX, bandY, bandW, bandH, 14);
   g.fill();
   g.fillStyle = videoThemeOf(state).accent;
-  g.fillRect(w * 0.04, bandY, 8, bandH);
-  g.fillStyle = "#FFFFFF";
-  g.textAlign = "center";
+  g.fillRect(bandX, bandY, 8, bandH);
   lines.forEach((line, i) => {
-    g.fillText(line, w / 2, bandY + size * 0.55 + (i + 0.82) * size * 1.25);
+    drawOutlinedLine(g, line, bandCx, bandY + size * 0.30 + (i + 0.85) * size * 1.22, size, "#FFFFFF");
   });
-  g.font = `800 ${Math.round(unit * 0.045)}px ${FONT}`;
+  g.font = `800 ${creditSize}px ${FONT}`;
   g.fillStyle = videoThemeOf(state).accent;
-  g.fillText("歌ってみた", w / 2, bandY + bandH - size * 0.32);
+  g.textAlign = "center";
+  g.fillText("歌ってみた", bandCx, bandY + bandH - creditSize * 0.55);
   g.textAlign = "left";
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   if (!blob) throw new Error("サムネイルを生成できませんでした");

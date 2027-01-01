@@ -94,3 +94,11 @@ data URL でプロジェクト内に保持する（CSP `img-src data:` の範囲
 `src/components/UtaitePanel.tsx`（フロー画面）。MCP `render_video` も
 6スタイルを受け付ける（ツール数は14件のまま）。
 撮影用ハッシュ: `#demo&utaite=1..5`、`&style=karaoke` 等、`&aspect=1:1` 等。
+
+v0.2.1 で歌詞表示を定番フォーマット分析（`../UTAITE-VIDEO-ANALYSIS.md`）に
+合わせて作り直した。字幕寸法・安全領域は `src/app/subtitleLayout.ts` に分離し
+単体テストで固定。縦9:16は字幕ボックス下端70%・中心45%・最大幅74%で
+Shorts/Reels UI帯を避け、現在行は最大2行折り返しで収まる最大サイズ、
+次行は65%サイズで薄く下に出す。横16:9は下部字幕（下端88%）。
+動画ステップは設定をタブ化し、プレビューが表示領域を最大限使う
+（書き出しと同解像度で描画）。確認スクショは `screenshots/v021-*.png`。

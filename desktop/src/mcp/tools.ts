@@ -76,7 +76,7 @@ export const TOOLS: ToolDef[] = [
     run: async (host) => {
       const p = host.getProject();
       return {
-        app: "utAIte WR-25 (Windows/Tauri)", version: "0.2.0",
+        app: "utAIte WR-25 (Windows/Tauri)", version: "0.2.2",
         project: p.name, bpm: p.bpm, trackCount: p.tracks.length,
         durationSec: +projectDuration(p).toFixed(2),
         playing: host.isPlaying(), recording: host.isRecording(),

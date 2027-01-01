@@ -55,7 +55,11 @@ public final class UtaiteFlow {
         /** 0伴奏 1録音 2仕上げ 3動画 4投稿 */
         public int step = 0;
         public String lyrics = "";
+        /** かんたんモード（既定）/ くわしくモード。 */
+        public boolean simpleMode = true;
         public boolean pitchOn = true;
+        /** 音程補正の強さ 0..1（くわしくモードで調整）。 */
+        public double pitchStrength = 0.45;
         public boolean harmonyOn = true;
         public boolean finished = false;
         public String styleId = STYLE_CHARACTER;
@@ -84,7 +88,9 @@ public final class UtaiteFlow {
             Settings s = new Settings();
             s.step = step;
             s.lyrics = lyrics;
+            s.simpleMode = simpleMode;
             s.pitchOn = pitchOn;
+            s.pitchStrength = pitchStrength;
             s.harmonyOn = harmonyOn;
             s.finished = finished;
             s.styleId = styleId;
@@ -436,6 +442,16 @@ public final class UtaiteFlow {
                                       int sampleRate,
                                       boolean pitchOn, boolean harmonyOn,
                                       int maxTracks) {
+        return finish(tracks, master, sampleRate, pitchOn, 0.45,
+                harmonyOn, maxTracks);
+    }
+
+    public static FinishResult finish(List<Mixer.Track> tracks,
+                                      Mixer.Master master,
+                                      int sampleRate,
+                                      boolean pitchOn, double pitchStrength,
+                                      boolean harmonyOn,
+                                      int maxTracks) {
         FinishResult r = new FinishResult();
         int vi = vocalIndex(tracks);
         r.vocalIndex = vi;
@@ -464,11 +480,12 @@ public final class UtaiteFlow {
 
         List<String> done = new ArrayList<>();
         if (pitchOn && !analysis.blobs.isEmpty()) {
+            double strength = Math.max(0, Math.min(1, pitchStrength));
             vocal.pcm = PitchEdit.synthesize(original, analysis,
-                    analysis.blobs, 0.45, 80, 0.7);
+                    analysis.blobs, strength, 80, 0.7);
             vocal.pcmDirty = true;
             r.pitchApplied = true;
-            done.add("ピッチ補正（弱め）");
+            done.add("音程を整えた");
         }
 
         boolean hasHarmony = false;
@@ -507,16 +524,16 @@ public final class UtaiteFlow {
             harmony.pcmDirty = true;
             tracks.add(harmony);
             r.harmonyAdded = true;
-            done.add("ハモリ上下");
+            done.add("ハモリを足した");
         }
 
         AutoMix.Result mix = AutoMix.apply(tracks, master);
-        if (mix != null) done.add("おまかせミックス");
+        if (mix != null) done.add("音量バランス");
         master.targetLufs = -8.5;
         master.loudness = true;
         master.limiter = true;
         if (master.glue <= 0) master.glue = 0.5;
-        done.add("マスター -8.5 LUFS");
+        done.add("投稿向けの音圧");
 
         if (harmonyOn && !r.harmonyAdded) {
             done.add(hasHarmony ? "ハモリは既存を使用"
@@ -632,10 +649,21 @@ public final class UtaiteFlow {
     public static double[] characterRect(String position, double scale,
                                          double imageAspect,
                                          double frameAspect) {
+        return characterRect(position, scale, imageAspect, frameAspect, 0);
+    }
+
+    /**
+     * @param heightFrac 標準の高さ（配置領域の高さ比）。0以下なら既定。
+     *                   スタイルごとに立ち絵の占有率を変えるための口。
+     */
+    public static double[] characterRect(String position, double scale,
+                                         double imageAspect,
+                                         double frameAspect,
+                                         double heightFrac) {
         double s = Math.max(0.4, Math.min(1.6, scale));
         double imgA = imageAspect > 0 ? imageAspect : 0.6;
-        // 標準の高さ: 縦画面で画面高の62%、横画面で88%。
-        double baseH = frameAspect < 0.8 ? 0.78 : frameAspect > 1.2 ? 0.78 : 0.82;
+        double baseH = heightFrac > 0 ? heightFrac
+                : frameAspect < 0.8 ? 0.78 : frameAspect > 1.2 ? 0.78 : 0.82;
         double h = Math.min(0.98, baseH * s);
         double w = h * imgA / Math.max(0.2, frameAspect);
         if (w > 0.96) {
@@ -653,6 +681,183 @@ public final class UtaiteFlow {
         double left = Math.max(0.01, Math.min(0.99 - w, cx - w / 2));
         double top = Math.max(0.01, bottom - h);
         return new double[]{left, top, left + w, top + h};
+    }
+
+    // ------------------------------------------------- subtitle layout
+
+    /**
+     * 字幕レイアウト（動画実寸px）。根拠は UTAITE-VIDEO-ANALYSIS.md:
+     * 縦型は安全領域（上12-15%・下24-28%・右12-16%を避ける）内へ
+     * 歌詞を置き、下端65-72%・最大幅72-80%・中心45%・56-84px
+     * （カラオケ強調72-96px）。横型は下部型48-72px・最大幅84-90%・
+     * 下端82-90%（カラオケ72-110px）。次行は現在行の60-75%。
+     * アスペクト比で配置系を分ける（同じ比率配置を使い回さない）。
+     */
+    public static final class SubtitleLayout {
+        public double currentSize;
+        public double nextSize;
+        public double maxWidth;
+        /** 字幕ブロック（現在行＋次行）の下端（画面高比）。 */
+        public double bottomFrac;
+        /** 字幕の中心（画面幅比）。縦型は右ボタン列を避けて45%。 */
+        public double centerXFrac;
+    }
+
+    public static SubtitleLayout subtitleLayout(int width, int height,
+                                                boolean karaoke) {
+        SubtitleLayout l = new SubtitleLayout();
+        boolean portrait = height > width * 1.2;
+        boolean landscape = width > height * 1.2;
+        if (portrait) {
+            l.currentSize = width * (karaoke ? 0.082 : 0.070);
+            l.maxWidth = width * 0.76;
+            l.bottomFrac = karaoke ? 0.68 : 0.70;
+            l.centerXFrac = 0.45;
+        } else if (landscape) {
+            l.currentSize = height * (karaoke ? 0.085 : 0.066);
+            l.maxWidth = width * 0.87;
+            l.bottomFrac = 0.88;
+            l.centerXFrac = 0.5;
+        } else {
+            l.currentSize = width * (karaoke ? 0.082 : 0.070);
+            l.maxWidth = width * 0.84;
+            l.bottomFrac = 0.86;
+            l.centerXFrac = 0.5;
+        }
+        l.nextSize = l.currentSize * 0.66;
+        return l;
+    }
+
+    /**
+     * シンプル歌詞の現在行サイズ。分析の中央型目安
+     * （縦型72-96px / 横型72-110px）の上寄り。
+     */
+    public static double centerLyricSize(int width, int height) {
+        boolean portrait = height > width * 1.2;
+        boolean landscape = width > height * 1.2;
+        if (portrait) return width * 0.082;
+        if (landscape) return height * 0.095;
+        return width * 0.085;
+    }
+
+    /** 文字の概算幅（全角=1）。描画前の折り返し判定用。 */
+    public static double lyricUnits(String text) {
+        if (text == null) return 0;
+        double units = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == ' ' || c == '　') units += 0.35;
+            else if (c < 0x1100) units += 0.55; // ASCII・半角
+            else units += 1.0;                  // かな・漢字・全角
+        }
+        return units;
+    }
+
+    /**
+     * 歌詞1行を最大 maxLines 行へ折り返す。英語は単語境界で切り、
+     * 単語自体が長ければ文字で切る。収まらない分は末尾を…にする。
+     * 空行は空リスト。
+     */
+    public static List<String> wrapLyric(String text, double maxUnits,
+                                         int maxLines) {
+        List<String> lines = new ArrayList<>();
+        if (text == null || maxLines < 1 || maxUnits < 1) return lines;
+        String rest = text.trim();
+        if (rest.isEmpty()) return lines;
+        // 2行に収まる場合は行長を均す（「そう」だけ残る折り返し回避）。
+        if (maxLines == 2 && lyricUnits(rest) > maxUnits
+                && lyricUnits(rest) <= maxUnits * 2) {
+            int cut = balancedCut(rest, maxUnits);
+            if (cut > 0 && cut < rest.length()) {
+                lines.add(rest.substring(0, cut).trim());
+                lines.add(rest.substring(cut).trim());
+                return lines;
+            }
+        }
+        while (!rest.isEmpty() && lines.size() < maxLines) {
+            if (lyricUnits(rest) <= maxUnits) {
+                lines.add(rest);
+                rest = "";
+                break;
+            }
+            if (lines.size() == maxLines - 1) {
+                String line = cutUnits(rest, maxUnits - 0.6);
+                lines.add(line.trim() + "…");
+                rest = "";
+                break;
+            }
+            // 収まる最大の接頭辞を取り、英語なら直前の空白へ戻す。
+            String head = cutUnits(rest, maxUnits);
+            int cut = head.length();
+            int space = head.lastIndexOf(' ');
+            boolean asciiWord = space > 0
+                    && rest.charAt(Math.min(cut, rest.length() - 1)) != ' '
+                    && isAscii(rest.charAt(space + 1));
+            if (asciiWord && space >= head.length() / 2) cut = space;
+            if (cut <= 0) cut = 1;
+            lines.add(rest.substring(0, cut).trim());
+            rest = rest.substring(cut).trim();
+        }
+        return lines;
+    }
+
+    /**
+     * 2行の長い方を最小にする切り位置。空白がある文は空白境界
+     * だけを候補にする（英語の単語を割らない）。空白境界で
+     * 収まらなければ -1（通常の折り返しへ落とす）。
+     */
+    private static int balancedCut(String text, double maxUnits) {
+        boolean hasSpace = text.contains(" ");
+        int best = -1;
+        double bestScore = Double.MAX_VALUE;
+        for (int i = 1; i < text.length(); i++) {
+            boolean spaceCut = text.charAt(i - 1) == ' '
+                    || text.charAt(i) == ' ';
+            if (hasSpace && !spaceCut) continue;
+            double a = lyricUnits(text.substring(0, i).trim());
+            double b = lyricUnits(text.substring(i).trim());
+            if (a > maxUnits || b > maxUnits || a == 0 || b == 0) continue;
+            double score = Math.max(a, b);
+            if (score < bestScore) {
+                bestScore = score;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private static boolean isAscii(char c) {
+        return c >= 0x21 && c < 0x7F;
+    }
+
+    /** 概算幅 maxUnits に収まる最大の接頭辞。 */
+    private static String cutUnits(String text, double maxUnits) {
+        double units = 0;
+        int i = 0;
+        while (i < text.length()) {
+            double w = lyricUnits(text.substring(i, i + 1));
+            if (units + w > maxUnits && i > 0) break;
+            units += w;
+            i++;
+        }
+        return text.substring(0, Math.max(1, i));
+    }
+
+    /**
+     * プレビュー枠（boxW×boxH）へ画面比を保って最大限入れた実寸。
+     * 枠いっぱいに広げ、黒帯は枠側に残さない（呼び出し側はこの
+     * 実寸でViewを測る）。
+     */
+    public static int[] previewFit(int boxW, int boxH,
+                                   int aspectW, int aspectH) {
+        if (boxW <= 0 || boxH <= 0 || aspectW <= 0 || aspectH <= 0) {
+            return new int[]{Math.max(1, boxW), Math.max(1, boxH)};
+        }
+        double scale = Math.min(boxW / (double) aspectW,
+                boxH / (double) aspectH);
+        return new int[]{
+                Math.max(1, (int) Math.round(aspectW * scale)),
+                Math.max(1, (int) Math.round(aspectH * scale))};
     }
 
     public static String describeStep(int step) {

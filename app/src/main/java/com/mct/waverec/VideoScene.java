@@ -60,6 +60,13 @@ public final class VideoScene {
         return bmp;
     }
 
+    /**
+     * 1フレーム描画。配置の根拠は UTAITE-VIDEO-ANALYSIS.md:
+     * 主役は1つ、歌詞の置き場所は固定、背景は一段引く。
+     * 縦型は安全領域（上12-15%・下24-28%・右12-16%）を避け、
+     * 横型は下部字幕、正方形は中央からやや下。プレビュー・
+     * サムネイル・書き出しは全てこの描画を通る。
+     */
     public static void draw(Bitmap bitmap, Scene scene, double timeSec,
                             double durationSec, boolean thumbnail) {
         int width = bitmap.getWidth();
@@ -68,13 +75,19 @@ public final class VideoScene {
         double progress = durationSec > 0
                 ? Math.max(0, Math.min(1, timeSec / durationSec)) : 0;
         if (thumbnail) progress = Math.max(progress, 0.35);
+        boolean portrait = height > width * 1.2f;
+        boolean landscape = width > height * 1.2f;
+        boolean hasLyrics = scene.lyrics != null && !scene.lyrics.isEmpty();
+        // 字幕ブロック上端（波形・トラックのパネルをその上へ収める）。
+        double subtitleTop = hasLyrics && !thumbnail
+                ? subtitleTopFrac(width, height, false) : 0;
 
         switch (style) {
             case UtaiteFlow.STYLE_TRACKS:
                 if (scene.lanes != null && !scene.lanes.isEmpty()) {
                     VideoExporter.drawTracksFrame(bitmap, scene.lanes,
                             timeSec, timeSec, durationSec, scene.title,
-                            width, height, scene.theme);
+                            width, height, scene.theme, subtitleTop);
                     if (!thumbnail) {
                         drawSubtitle(new Canvas(bitmap), scene,
                                 width, height, timeSec, false);
@@ -85,7 +98,8 @@ public final class VideoScene {
             case UtaiteFlow.STYLE_WAVEFORM:
                 VideoExporter.drawFrame(bitmap, scene.peaks,
                         (float) progress, scene.title, timeSec, durationSec,
-                        width, height, scene.theme, scene.bgEffect);
+                        width, height, scene.theme, scene.bgEffect,
+                        subtitleTop);
                 if (!thumbnail) {
                     drawSubtitle(new Canvas(bitmap), scene,
                             width, height, timeSec, false);
@@ -97,52 +111,80 @@ public final class VideoScene {
 
         Canvas canvas = new Canvas(bitmap);
         drawGround(canvas, scene, width, height);
-        float u = Math.min(width, height) / 1080f;
-        boolean portrait = height > width * 1.2f;
-        boolean landscape = width > height * 1.2f;
 
         switch (style) {
             case UtaiteFlow.STYLE_CHARACTER: {
-                drawTitle(canvas, scene, width, height,
-                        portrait ? 0.075f : 0.11f, thumbnail ? 92f : 72f);
+                // 主役は立ち絵。縦型は高さ約62%・顔を安全領域へ、
+                // 横型は高さ約92%。曲名は縦型で上部UIの下、横型で隅。
+                if (thumbnail) {
+                    drawThumbTitle(canvas, scene, width, height, portrait);
+                } else if (landscape) {
+                    drawCornerTitle(canvas, scene, width, height);
+                } else {
+                    drawTitle(canvas, scene, width, height,
+                            portrait ? 0.195f : 0.105f, portrait ? 76f : 68f);
+                }
                 if (scene.character != null) {
-                    drawCharacter(canvas, scene, width, height, timeSec,
-                            portrait ? 0.80f : 0.86f);
+                    RectF area = portrait
+                            ? new RectF(0, height * (thumbnail ? 0.24f : 0.13f),
+                                    width, height * (thumbnail ? 0.96f : 0.85f))
+                            : landscape
+                            ? new RectF(0, 0, width, height * 0.98f)
+                            : new RectF(0, height * 0.08f, width,
+                                    height * 0.94f);
+                    drawCharacterIn(canvas, scene, area, timeSec,
+                            portrait ? 0.86f : landscape ? 0.94f : 0.88f);
                 } else {
                     drawWaveBars(canvas, scene, width, height,
-                            height * 0.46f, height * 0.22f, progress);
+                            height * (portrait ? 0.40f : 0.44f),
+                            height * 0.14f, progress);
                 }
                 if (!thumbnail) {
-                    drawSubtitle(canvas, scene, width, height, timeSec, false);
+                    drawSubtitle(canvas, scene, width, height, timeSec,
+                            false);
+                    drawProgress(canvas, scene, width, height, progress);
                 }
-                drawProgress(canvas, scene, width, height, progress);
                 break;
             }
             case UtaiteFlow.STYLE_KARAOKE: {
-                drawTitle(canvas, scene, width, height,
-                        portrait ? 0.07f : 0.10f, thumbnail ? 84f : 64f);
-                if (scene.character != null) {
-                    drawCharacter(canvas, scene, width, height, timeSec,
-                            portrait ? 0.66f : 0.72f);
+                // 主役は色変わり字幕。立ち絵は上側へ小さく分ける。
+                drawKaraokeGround(canvas, scene, width, height);
+                if (landscape) {
+                    drawCornerTitle(canvas, scene, width, height);
                 } else {
-                    drawWaveBars(canvas, scene, width, height,
-                            height * 0.38f, height * 0.16f, progress);
+                    drawTitle(canvas, scene, width, height,
+                            portrait ? 0.195f : 0.105f, portrait ? 72f : 64f);
                 }
+                if (scene.character != null) {
+                    RectF area = portrait
+                            ? new RectF(0, height * 0.18f, width,
+                                    height * 0.55f)
+                            : landscape
+                            ? new RectF(0, 0, width, height * 0.72f)
+                            : new RectF(0, height * 0.09f, width,
+                                    height * 0.68f);
+                    drawCharacterIn(canvas, scene, area, timeSec, 0.88f);
+                }
+                drawSubtitle(canvas, scene, width, height, timeSec, true);
                 if (!thumbnail) {
-                    drawSubtitle(canvas, scene, width, height, timeSec, true);
+                    drawProgress(canvas, scene, width, height, progress);
                 }
-                drawProgress(canvas, scene, width, height, progress);
                 break;
             }
             case UtaiteFlow.STYLE_LYRICS: {
-                drawTitle(canvas, scene, width, height,
-                        portrait ? 0.10f : 0.14f, thumbnail ? 96f : 76f);
-                if (!thumbnail) {
-                    drawCenterLyrics(canvas, scene, width, height, timeSec);
-                } else if (scene.character != null) {
-                    drawCharacter(canvas, scene, width, height, timeSec, 0.86f);
+                // 主役は歌詞そのもの。立ち絵は出さない。
+                if (thumbnail) {
+                    drawThumbTitle(canvas, scene, width, height, portrait);
+                } else if (landscape) {
+                    drawCornerTitle(canvas, scene, width, height);
+                } else {
+                    drawTitle(canvas, scene, width, height,
+                            portrait ? 0.195f : 0.105f, portrait ? 72f : 64f);
                 }
-                drawProgress(canvas, scene, width, height, progress);
+                drawCenterLyrics(canvas, scene, width, height, timeSec);
+                if (!thumbnail) {
+                    drawProgress(canvas, scene, width, height, progress);
+                }
                 break;
             }
             case UtaiteFlow.STYLE_JACKET:
@@ -152,11 +194,23 @@ public final class VideoScene {
                 break;
             }
         }
-        // フッター（サムネイルでは曲名を優先して省く）。
-        if (!thumbnail) {
-            Paint paint = textPaint(scene.theme.muted, 32f * u, false);
-            canvas.drawText("utAIte WR-25", width / 2f, height * 0.975f, paint);
+        // クレジットは歌詞と競わせない: 歌詞なし・横型のみ隅へ小さく。
+        if (!thumbnail && !hasLyrics && landscape) {
+            float u = Math.min(width, height) / 1080f;
+            Paint paint = textPaint(scene.theme.muted, 30f * u, false);
+            paint.setTextAlign(Paint.Align.RIGHT);
+            canvas.drawText("utAIte WR-25", width * 0.97f,
+                    height * 0.96f, paint);
         }
+    }
+
+    /** 字幕ブロック（現在行2行＋次行）の上端の目安（画面高比）。 */
+    private static double subtitleTopFrac(int width, int height,
+                                          boolean karaoke) {
+        UtaiteFlow.SubtitleLayout l =
+                UtaiteFlow.subtitleLayout(width, height, karaoke);
+        double blockH = l.currentSize * 2.36 + l.nextSize * 1.45;
+        return Math.max(0.30, l.bottomFrac - blockH / height);
     }
 
     // ------------------------------------------------------------- parts
@@ -228,14 +282,96 @@ public final class VideoScene {
                 sizeU * u, true);
         if (onImage) paint.setShadowLayer(10f * u, 0, 3f * u,
                 Color.argb(180, 0, 0, 0));
-        float size = fitTextSize(paint, text, width * 0.88f, sizeU * u, 34f * u);
+        boolean portrait = height > width * 1.2f;
+        float maxW = width * (portrait ? 0.76f : 0.88f);
+        float cx = width * (portrait ? 0.45f : 0.5f);
+        float size = fitTextSize(paint, text, maxW, sizeU * u, 34f * u);
         paint.setTextSize(size);
-        List<String> lines = wrap(paint, text, width * 0.88f, 2);
+        List<String> lines = wrap(paint, text, maxW, 2);
         float lineH = size * 1.22f;
         float first = height * baselineFrac;
         for (int i = 0; i < lines.size(); i++) {
-            canvas.drawText(lines.get(i), width / 2f, first + i * lineH, paint);
+            drawOutlined(canvas, lines.get(i), cx, first + i * lineH,
+                    paint, onImage);
         }
+    }
+
+    /** 縁取り付きで1行描く（背景画像の上でのみ縁取り）。 */
+    private static void drawOutlined(Canvas canvas, String text, float cx,
+                                     float baseline, Paint fill,
+                                     boolean outline) {
+        drawOutlined(canvas, text, cx, baseline, fill, outline, 0.12f);
+    }
+
+    private static void drawOutlined(Canvas canvas, String text, float cx,
+                                     float baseline, Paint fill,
+                                     boolean outline, float strokeFrac) {
+        if (outline) {
+            Paint stroke = new Paint(fill);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+            stroke.setStrokeWidth(fill.getTextSize() * strokeFrac);
+            stroke.setColor(Color.argb(220, 12, 12, 16));
+            canvas.drawText(text, cx, baseline, stroke);
+        }
+        canvas.drawText(text, cx, baseline, fill);
+    }
+
+    /** 横型の曲名は左上の隅へ小さく常時表示（立ち絵と競わせない）。 */
+    private static void drawCornerTitle(Canvas canvas, Scene scene,
+                                        int width, int height) {
+        String text = scene.title == null ? "" : scene.title.trim();
+        if (text.isEmpty()) text = "歌ってみた";
+        float u = Math.min(width, height) / 1080f;
+        boolean onImage = scene.bgImage != null;
+        Paint paint = textPaint(onImage ? Color.WHITE : scene.theme.text,
+                46f * u, true);
+        paint.setTextAlign(Paint.Align.LEFT);
+        shrink(paint, text, width * 0.42f, 30f * u);
+        List<String> lines = wrap(paint, text, width * 0.42f, 1);
+        if (!lines.isEmpty()) {
+            drawOutlined(canvas, lines.get(0), width * 0.035f,
+                    height * 0.085f, paint, onImage);
+        }
+    }
+
+    /**
+     * サムネイルの曲名: 読ませる文字は曲名だけ（分析）。
+     * 1行の高さが画面高15-25%になる大きさで中央から少し上へ。
+     */
+    private static void drawThumbTitle(Canvas canvas, Scene scene,
+                                       int width, int height,
+                                       boolean portrait) {
+        String text = scene.title == null ? "" : scene.title.trim();
+        if (text.isEmpty()) text = "歌ってみた";
+        boolean onImage = scene.bgImage != null;
+        float size = height * (portrait ? 0.125f : 0.16f);
+        Paint paint = textPaint(onImage ? Color.WHITE : scene.theme.text,
+                size, true);
+        float maxW = width * (portrait ? 0.76f : 0.84f);
+        shrink(paint, text, maxW, height * 0.07f);
+        List<String> lines = wrap(paint, text, maxW, 2);
+        float lineH = paint.getTextSize() * 1.18f;
+        float cx = width * (portrait ? 0.45f : 0.5f);
+        float first = height * (portrait ? 0.245f : 0.24f)
+                - (lines.size() - 1) * lineH / 2f;
+        for (int i = 0; i < lines.size(); i++) {
+            drawOutlined(canvas, lines.get(i), cx, first + i * lineH,
+                    paint, true, 0.06f);
+        }
+    }
+
+    /** カラオケの下部は暗い帯で字幕面を作る（カラオケ画面の型）。 */
+    private static void drawKaraokeGround(Canvas canvas, Scene scene,
+                                          int width, int height) {
+        boolean portrait = height > width * 1.2f;
+        float top = height * (portrait ? 0.50f : 0.58f);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setShader(new LinearGradient(0, top, 0, height,
+                Color.argb(0, 10, 10, 14), Color.argb(178, 10, 10, 14),
+                Shader.TileMode.CLAMP));
+        canvas.drawRect(0, top, width, height, paint);
+        paint.setShader(null);
     }
 
     private static float fitTextSize(Paint paint, String text,
@@ -279,10 +415,14 @@ public final class VideoScene {
                                      int height, float midY, float maxBarH,
                                      double progress) {
         float u = Math.min(width, height) / 1080f;
-        float padX = width * 0.08f;
-        float innerW = width - padX * 2;
-        RectF panel = new RectF(padX - 28f * u, midY - maxBarH / 2 - 36f * u,
-                width - padX + 28f * u, midY + maxBarH / 2 + 36f * u);
+        boolean portrait = height > width * 1.2f;
+        float panelW = width * (portrait ? 0.76f : 0.88f);
+        float centerX = width * (portrait ? 0.45f : 0.5f);
+        float padX = centerX - panelW / 2f + 28f * u;
+        float innerW = panelW - 56f * u;
+        RectF panel = new RectF(centerX - panelW / 2f,
+                midY - maxBarH / 2 - 36f * u, centerX + panelW / 2f,
+                midY + maxBarH / 2 + 36f * u);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(Color.argb(scene.theme.dark ? 110 : 44, 0, 0, 0));
         RectF shadow = new RectF(panel);
@@ -291,14 +431,19 @@ public final class VideoScene {
         Material.drawPanel(canvas, panel, 8f * u, scene.theme, 3f * u);
         float[] peaks = scene.peaks;
         if (peaks == null || peaks.length == 0) peaks = new float[]{0.2f};
+        float peakMax = 0;
+        for (float v : peaks) peakMax = Math.max(peakMax, v);
+        float peakScale = peakMax > 0.05f
+                ? Math.min(3f, 0.95f / peakMax) : 1f;
         float slot = innerW / peaks.length;
-        float barW = Math.max(3f, slot * 0.6f);
+        float barW = Math.max(3f, slot * 0.72f);
         RectF rect = new RectF();
         for (int i = 0; i < peaks.length; i++) {
             float frac = (i + 0.5f) / peaks.length;
             paint.setColor(frac <= progress ? scene.theme.panelAccent
                     : Color.argb(110, 255, 255, 255));
-            float barH = Math.max(8f * u, peaks[i] * maxBarH);
+            float barH = Math.max(8f * u,
+                    Math.min(1f, peaks[i] * peakScale) * maxBarH);
             float x = padX + slot * i + (slot - barW) / 2f;
             rect.set(x, midY - barH / 2f, x + barW, midY + barH / 2f);
             canvas.drawRect(rect, paint);
@@ -307,11 +452,13 @@ public final class VideoScene {
 
     private static void drawProgress(Canvas canvas, Scene scene, int width,
                                      int height, double progress) {
+        // 縦型はプラットフォームの進行表示と重なるので出さない（分析）。
+        if (height > width * 1.2f) return;
         float u = Math.min(width, height) / 1080f;
         float pillW = width * 0.62f;
         float pillH = Math.max(4f, 10f * u);
         float x = (width - pillW) / 2f;
-        float y = height * 0.945f;
+        float y = height * 0.94f;
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(scene.bgImage != null
                 ? Color.argb(90, 255, 255, 255) : scene.theme.pale);
@@ -326,6 +473,21 @@ public final class VideoScene {
     private static void drawSubtitle(Canvas canvas, Scene scene, int width,
                                      int height, double timeSec,
                                      boolean karaoke) {
+        drawSubtitle(canvas, scene, width, height, timeSec, karaoke,
+                true, 0, 0);
+    }
+
+    /**
+     * 字幕ブロック。現在行は太字＋縁取り（文字サイズの12%）で大きく
+     * 最大2行、次行は66%サイズで薄く。帯は敷かず縁取りで読ませる。
+     * @param centerXFracOverride 0以下でレイアウト既定（縦型45%）
+     * @param maxWidthOverride 0以下でレイアウト既定
+     */
+    private static void drawSubtitle(Canvas canvas, Scene scene, int width,
+                                     int height, double timeSec,
+                                     boolean karaoke, boolean showNext,
+                                     double centerXFracOverride,
+                                     double maxWidthOverride) {
         if (scene.lyrics == null || scene.lyrics.isEmpty()) return;
         int idx = UtaiteFlow.lineIndexAt(scene.lyrics, timeSec);
         String current = idx >= 0 ? scene.lyrics.get(idx).text : "";
@@ -337,72 +499,123 @@ public final class VideoScene {
                 if (line.startSec > timeSec) { next = line.text; break; }
             }
         }
+        if (!showNext) next = "";
         if (current.isEmpty() && next.isEmpty()) return;
-        float u = Math.min(width, height) / 1080f;
-        boolean portrait = height > width;
-        float bandH = (karaoke ? 168f : 150f) * u;
-        float bandBottom = height * (portrait ? 0.925f : 0.93f);
-        RectF band = new RectF(width * 0.045f, bandBottom - bandH,
-                width * 0.955f, bandBottom);
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(Color.argb(196, 18, 18, 22));
-        canvas.drawRoundRect(band, 10f * u, 10f * u, paint);
-        paint.setColor(scene.theme.panelAccent);
-        canvas.drawRect(band.left, band.top, band.left + 7f * u, band.bottom,
-                paint);
 
-        float maxW = band.width() - 56f * u;
-        if (!current.isEmpty()) {
-            float size = (karaoke ? 62f : 56f) * u;
-            Paint tp = textPaint(Color.WHITE, size, true);
-            while (size > 30f * u && tp.measureText(current) > maxW) {
-                size *= 0.93f;
-                tp.setTextSize(size);
-            }
-            float baseline = band.top + bandH * (next.isEmpty() ? 0.62f : 0.46f);
-            if (karaoke && idx >= 0) {
-                double frac = UtaiteFlow.karaokeFraction(
-                        scene.lyrics.get(idx), timeSec);
-                float textW = tp.measureText(current);
-                float left = width / 2f - textW / 2f;
-                tp.setColor(Color.argb(150, 255, 255, 255));
-                tp.setTextAlign(Paint.Align.LEFT);
-                canvas.drawText(current, left, baseline, tp);
-                canvas.save();
-                canvas.clipRect(left, band.top, left + textW * (float) frac,
-                        band.bottom);
-                tp.setColor(scene.theme.panelAccent);
-                canvas.drawText(current, left, baseline, tp);
-                canvas.restore();
-            } else {
-                canvas.drawText(current, width / 2f, baseline, tp);
-            }
-        }
+        UtaiteFlow.SubtitleLayout layout =
+                UtaiteFlow.subtitleLayout(width, height, karaoke);
+        float maxW = (float) (maxWidthOverride > 0
+                ? maxWidthOverride : layout.maxWidth);
+        float cx = width * (float) (centerXFracOverride > 0
+                ? centerXFracOverride : layout.centerXFrac);
+        float bottom = height * (float) layout.bottomFrac;
+        float nextSize = (float) layout.nextSize;
+
+        // 次行（小さく薄く）。現在行が無い間は次行だけを出す。
+        float currentBottom = bottom;
         if (!next.isEmpty()) {
-            Paint np = textPaint(Color.argb(190, 255, 255, 255),
-                    38f * u, false);
-            float size = 38f * u;
-            while (size > 24f * u && np.measureText(next) > maxW) {
-                size *= 0.93f;
-                np.setTextSize(size);
+            Paint np = textPaint(Color.WHITE, nextSize, true);
+            List<String> nextLines = UtaiteFlow.wrapLyric(next,
+                    maxW / nextSize, 1);
+            String nextText = nextLines.isEmpty() ? next : nextLines.get(0);
+            shrink(np, nextText, maxW, nextSize * 0.7f);
+            drawLyricLine(canvas, nextText, cx, bottom, np,
+                    Color.argb(150, 255, 255, 255), -1);
+            currentBottom = bottom - nextSize * 1.45f;
+        }
+        if (current.isEmpty()) return;
+
+        float size = (float) layout.currentSize;
+        Paint tp = textPaint(Color.WHITE, size, true);
+        List<String> lines = UtaiteFlow.wrapLyric(current, maxW / size, 2);
+        // 実測で溢れる場合だけ少し縮める（下限は基準の70%）。
+        while (size > layout.currentSize * 0.7f
+                && widest(tp, lines) > maxW) {
+            size *= 0.94f;
+            tp.setTextSize(size);
+            lines = UtaiteFlow.wrapLyric(current, maxW / size, 2);
+        }
+        double frac = karaoke && idx >= 0
+                ? UtaiteFlow.karaokeFraction(scene.lyrics.get(idx), timeSec)
+                : -1;
+        float lineH = size * 1.18f;
+        float firstBaseline = currentBottom - (lines.size() - 1) * lineH;
+        // カラオケ色変わりは行ごとの文字数比で配分する。
+        double totalUnits = 0;
+        for (String line : lines) totalUnits += UtaiteFlow.lyricUnits(line);
+        double doneUnits = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            double lineUnits = UtaiteFlow.lyricUnits(line);
+            double lineFrac = -1;
+            if (frac >= 0 && totalUnits > 0) {
+                lineFrac = Math.max(0, Math.min(1,
+                        (frac * totalUnits - doneUnits)
+                                / Math.max(0.01, lineUnits)));
             }
-            canvas.drawText(next, width / 2f,
-                    band.top + bandH * (current.isEmpty() ? 0.62f : 0.82f), np);
+            drawLyricLine(canvas, line, cx, firstBaseline + i * lineH,
+                    tp, Color.WHITE, lineFrac);
+            doneUnits += lineUnits;
+        }
+    }
+
+    private static float widest(Paint paint, List<String> lines) {
+        float max = 0;
+        for (String line : lines) {
+            max = Math.max(max, paint.measureText(line));
+        }
+        return max;
+    }
+
+    /**
+     * 歌詞1行: 暗い縁取り＋白文字。karaokeFrac>=0 なら既唱部分を
+     * 琥珀色へ塗り替える（明度差でも分かる色変わり）。
+     */
+    private static void drawLyricLine(Canvas canvas, String text, float cx,
+                                      float baseline, Paint fillPaint,
+                                      int fillColor, double karaokeFrac) {
+        Paint stroke = new Paint(fillPaint);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        stroke.setStrokeWidth(fillPaint.getTextSize() * 0.12f);
+        int alpha = Color.alpha(fillColor);
+        stroke.setColor(Color.argb(Math.max(alpha, 200), 12, 12, 16));
+        canvas.drawText(text, cx, baseline, stroke);
+        Paint fill = new Paint(fillPaint);
+        fill.setColor(fillColor);
+        canvas.drawText(text, cx, baseline, fill);
+        if (karaokeFrac > 0) {
+            float textW = fill.measureText(text);
+            float left = cx - textW / 2f;
+            canvas.save();
+            canvas.clipRect(left - fill.getTextSize() * 0.1f,
+                    baseline - fill.getTextSize() * 1.1f,
+                    left + textW * (float) karaokeFrac,
+                    baseline + fill.getTextSize() * 0.35f);
+            fill.setColor(Color.rgb(255, 196, 0));
+            canvas.drawText(text, cx, baseline, fill);
+            canvas.restore();
         }
     }
 
     private static void drawCenterLyrics(Canvas canvas, Scene scene,
                                          int width, int height,
                                          double timeSec) {
-        float u = Math.min(width, height) / 1080f;
+        boolean portrait = height > width * 1.2f;
         boolean onImage = scene.bgImage != null;
         int mainColor = onImage ? Color.WHITE : scene.theme.text;
-        int subColor = onImage ? Color.argb(200, 255, 255, 255)
+        int subColor = onImage ? Color.argb(170, 255, 255, 255)
                 : scene.theme.muted;
+        float cx = width * (portrait ? 0.45f : 0.5f);
+        float maxW = width * (portrait ? 0.76f : 0.86f);
         if (scene.lyrics == null || scene.lyrics.isEmpty()) {
-            Paint paint = textPaint(subColor, 44f * u, false);
-            canvas.drawText("歌詞を貼るとここに表示されます",
-                    width / 2f, height * 0.52f, paint);
+            Paint paint = textPaint(subColor,
+                    (float) UtaiteFlow.centerLyricSize(width, height)
+                            * 0.55f, true);
+            shrink(paint, "歌詞を貼るとここに表示されます", maxW,
+                    paint.getTextSize() * 0.6f);
+            drawOutlined(canvas, "歌詞を貼るとここに表示されます", cx,
+                    height * 0.52f, paint, onImage);
             return;
         }
         int idx = UtaiteFlow.lineIndexAt(scene.lyrics, timeSec);
@@ -416,29 +629,59 @@ public final class VideoScene {
                 if (line.startSec > timeSec) { next = line.text; break; }
             }
         }
-        float maxW = width * 0.88f;
-        if (!prev.isEmpty()) {
-            Paint p = textPaint(subColor, 40f * u, false);
-            shrink(p, prev, maxW, 26f * u);
-            canvas.drawText(prev, width / 2f, height * 0.40f, p);
-        }
+        float size = (float) UtaiteFlow.centerLyricSize(width, height);
+        float subSize = size * 0.52f;
+        // 縦型は全体を安全領域（下端72%以内）へ寄せる。
+        float centerY = height * (portrait ? 0.50f : 0.52f);
+        // 現在行ブロックを先に決め、前行・次行はその外側へ置く。
+        List<String> lines = new ArrayList<>();
+        Paint p = textPaint(mainColor, size, true);
         if (!current.isEmpty()) {
-            Paint p = textPaint(mainColor, 72f * u, true);
-            if (onImage) p.setShadowLayer(10f * u, 0, 3f * u,
-                    Color.argb(180, 0, 0, 0));
-            shrink(p, current, maxW, 36f * u);
-            List<String> lines = wrap(p, current, maxW, 2);
-            float lineH = p.getTextSize() * 1.25f;
-            float first = height * 0.52f - (lines.size() - 1) * lineH / 2f;
+            lines = UtaiteFlow.wrapLyric(current, maxW / size, 2);
+            while (size > UtaiteFlow.centerLyricSize(width, height) * 0.7f
+                    && widest(p, lines) > maxW) {
+                size *= 0.94f;
+                p.setTextSize(size);
+                lines = UtaiteFlow.wrapLyric(current, maxW / size, 2);
+            }
+        }
+        float lineH = size * 1.18f;
+        float first = centerY + size * 0.35f
+                - Math.max(0, lines.size() - 1) * lineH / 2f;
+        float blockTop = lines.isEmpty() ? centerY : first - size * 0.92f;
+        float blockBottom = lines.isEmpty() ? centerY
+                : first + (lines.size() - 1) * lineH + size * 0.28f;
+        if (!prev.isEmpty()) {
+            Paint pp = textPaint(subColor, subSize, false);
+            List<String> prevLines = UtaiteFlow.wrapLyric(prev,
+                    maxW / subSize, 1);
+            String text = prevLines.isEmpty() ? prev : prevLines.get(0);
+            shrink(pp, text, maxW, subSize * 0.7f);
+            drawOutlined(canvas, text, cx, blockTop - subSize * 0.85f, pp,
+                    onImage);
+        }
+        if (!lines.isEmpty()) {
+            // 差し色の罫で現在行の置き場所を固定して見せる。
+            Paint rule = new Paint(Paint.ANTI_ALIAS_FLAG);
+            rule.setColor(scene.theme.accent);
+            float ruleW = Math.min(maxW, widest(p, lines));
+            float ruleY = blockTop - size * 0.22f;
+            canvas.drawRect(cx - ruleW / 2f, ruleY,
+                    cx + ruleW / 2f, ruleY + Math.max(4f, size * 0.07f),
+                    rule);
             for (int i = 0; i < lines.size(); i++) {
-                canvas.drawText(lines.get(i), width / 2f,
-                        first + i * lineH, p);
+                drawOutlined(canvas, lines.get(i), cx, first + i * lineH,
+                        p, onImage);
             }
         }
         if (!next.isEmpty()) {
-            Paint p = textPaint(subColor, 44f * u, false);
-            shrink(p, next, maxW, 28f * u);
-            canvas.drawText(next, width / 2f, height * 0.66f, p);
+            Paint np = textPaint(subColor, subSize, false);
+            List<String> nextLines = UtaiteFlow.wrapLyric(next,
+                    maxW / subSize, 1);
+            String text = nextLines.isEmpty() ? next : nextLines.get(0);
+            shrink(np, text, maxW, subSize * 0.7f);
+            drawOutlined(canvas, text, cx,
+                    blockBottom + subSize * 1.25f, np, onImage);
         }
     }
 
@@ -453,16 +696,23 @@ public final class VideoScene {
 
     // ------------------------------------------------------------- jacket
 
+    /**
+     * ジャケット風: 正方形アートが主役（分析: 横型は画面高55-75%、
+     * 縦型は画面幅72-84%で上端15%より下）。字幕は下端へ寄せず
+     * 安全領域内、縦型では次行を省いてアート・曲名と競わせない。
+     */
     private static void drawJacket(Canvas canvas, Scene scene, int width,
                                    int height, double timeSec,
                                    double progress, boolean thumbnail,
                                    boolean landscape) {
         float u = Math.min(width, height) / 1080f;
-        boolean square = !landscape && height < width * 1.2f;
-        float art = Math.min(width, height)
-                * (landscape ? 0.78f : square ? 0.54f : 0.86f);
-        float artX = landscape ? width * 0.055f : (width - art) / 2f;
-        float artY = height * (landscape ? 0.11f : square ? 0.04f : 0.055f);
+        boolean portrait = height > width * 1.2f;
+        boolean square = !landscape && !portrait;
+        float art = landscape ? height * 0.72f
+                : square ? width * 0.48f : width * 0.72f;
+        float artX = landscape ? width * 0.045f
+                : width * (portrait ? 0.45f : 0.5f) - art / 2f;
+        float artY = height * (landscape ? 0.14f : square ? 0.04f : 0.155f);
         RectF artRect = new RectF(artX, artY, artX + art, artY + art);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(Color.argb(scene.theme.dark ? 120 : 52, 0, 0, 0));
@@ -478,10 +728,9 @@ public final class VideoScene {
         if (scene.character != null) {
             canvas.save();
             canvas.clipRect(artRect);
-            // ジャケット内では中央・下寄せで大きく。
             String pos = scene.characterPosition;
             scene.characterPosition = "bottom";
-            drawCharacterIn(canvas, scene, artRect, timeSec);
+            drawCharacterIn(canvas, scene, artRect, timeSec, 0.96f);
             scene.characterPosition = pos;
             canvas.restore();
         }
@@ -495,12 +744,12 @@ public final class VideoScene {
             float first = artRect.centerY()
                     - (lines.size() - 1) * lineH / 2f;
             for (int i = 0; i < lines.size(); i++) {
-                canvas.drawText(lines.get(i), width / 2f,
+                canvas.drawText(lines.get(i), artRect.centerX(),
                         first + i * lineH, tp);
             }
             paint.setColor(scene.theme.accent);
-            canvas.drawRect(width / 2f - 60f * u,
-                    artRect.bottom - 54f * u, width / 2f + 60f * u,
+            canvas.drawRect(artRect.centerX() - 60f * u,
+                    artRect.bottom - 54f * u, artRect.centerX() + 60f * u,
                     artRect.bottom - 44f * u, paint);
         }
         paint.setStyle(Paint.Style.STROKE);
@@ -509,36 +758,45 @@ public final class VideoScene {
         canvas.drawRect(artRect, paint);
         paint.setStyle(Paint.Style.FILL);
 
+        boolean hasLyrics = scene.lyrics != null && !scene.lyrics.isEmpty();
+        float titleCx = landscape ? (artRect.right + width) / 2f
+                : width * (portrait ? 0.45f : 0.5f);
         float titleY = landscape ? height * 0.30f
-                : artRect.bottom + 88f * u;
+                : artRect.bottom + (portrait ? 84f : 80f) * u;
         String title = scene.title == null ? "" : scene.title.trim();
         if (!title.isEmpty()) {
-            Paint tp = textPaint(scene.bgImage != null ? Color.WHITE
-                    : scene.theme.text, 64f * u, true);
-            if (scene.bgImage != null) {
-                tp.setShadowLayer(8f * u, 0, 2f * u,
-                        Color.argb(170, 0, 0, 0));
-            }
+            Paint tp = textPaint(scene.theme.text,
+                    (thumbnail ? 92f : 64f) * u, true);
             shrink(tp, title, landscape
-                    ? width - artRect.right - 90f * u : width * 0.88f,
-                    32f * u);
-            canvas.drawText(title, landscape
-                    ? (artRect.right + width) / 2f : width / 2f,
-                    titleY, tp);
+                    ? width - artRect.right - 90f * u
+                    : width * (portrait ? 0.76f : 0.86f), 32f * u);
+            List<String> lines = wrap(tp, title, landscape
+                    ? width - artRect.right - 90f * u
+                    : width * (portrait ? 0.76f : 0.86f), 1);
+            if (!lines.isEmpty()) {
+                canvas.drawText(lines.get(0), titleCx, titleY, tp);
+            }
         }
         if (landscape) {
-            // 右側に波形バー（全幅バーだとアートに重なるため簡易描画）。
             drawSideBars(canvas, scene, artRect.right + 50f * u,
-                    width - 50f * u, height * 0.52f, height * 0.16f,
+                    width - 50f * u, height * 0.50f, height * 0.12f,
                     progress);
-        } else {
-            float barsMid = Math.max(titleY + 92f * u,
-                    height * (square ? 0.72f : 0.76f));
+            if (!thumbnail) {
+                // 字幕は右カラム内へ（アートに重ねない）。
+                drawSubtitle(canvas, scene, width, height, timeSec, false,
+                        true, titleCx / width,
+                        width - artRect.right - 80f * u);
+            }
+        } else if (!hasLyrics || thumbnail) {
+            float barsMid = Math.min(height * 0.80f, titleY + 110f * u);
             drawWaveBars(canvas, scene, width, height, barsMid,
-                    height * 0.075f, progress);
+                    height * 0.06f, progress);
+        } else {
+            drawSubtitle(canvas, scene, width, height, timeSec, false,
+                    !portrait, 0, 0);
         }
         if (!thumbnail) {
-            drawSubtitle(canvas, scene, width, height, timeSec, false);
+            drawProgress(canvas, scene, width, height, progress);
         }
     }
 
@@ -556,14 +814,19 @@ public final class VideoScene {
         Material.drawPanel(canvas, panel, 8f * u, scene.theme, 3f * u);
         float[] peaks = scene.peaks;
         if (peaks == null || peaks.length == 0) peaks = new float[]{0.2f};
+        float peakMax = 0;
+        for (float v : peaks) peakMax = Math.max(peakMax, v);
+        float peakScale = peakMax > 0.05f
+                ? Math.min(3f, 0.95f / peakMax) : 1f;
         float slot = (right - left) / peaks.length;
-        float barW = Math.max(3f, slot * 0.6f);
+        float barW = Math.max(3f, slot * 0.72f);
         RectF rect = new RectF();
         for (int i = 0; i < peaks.length; i++) {
             float frac = (i + 0.5f) / peaks.length;
             paint.setColor(frac <= progress ? scene.theme.panelAccent
                     : Color.argb(110, 255, 255, 255));
-            float barH = Math.max(8f * u, peaks[i] * maxBarH);
+            float barH = Math.max(8f * u,
+                    Math.min(1f, peaks[i] * peakScale) * maxBarH);
             float x = left + slot * i + (slot - barW) / 2f;
             rect.set(x, midY - barH / 2f, x + barW, midY + barH / 2f);
             canvas.drawRect(rect, paint);
@@ -572,21 +835,15 @@ public final class VideoScene {
 
     // ------------------------------------------------------------- character
 
-    private static void drawCharacter(Canvas canvas, Scene scene, int width,
-                                      int height, double timeSec,
-                                      float bottomFrac) {
-        RectF area = new RectF(0, 0, width, height * bottomFrac);
-        drawCharacterIn(canvas, scene, area, timeSec);
-    }
-
     private static void drawCharacterIn(Canvas canvas, Scene scene,
-                                        RectF area, double timeSec) {
+                                        RectF area, double timeSec,
+                                        double heightFrac) {
         Bitmap base = scene.character;
         if (base == null) return;
         float frameAspect = area.width() / Math.max(1f, area.height());
         double imgAspect = base.getWidth() / (double) base.getHeight();
         double[] r = UtaiteFlow.characterRect(scene.characterPosition,
-                scene.characterScale, imgAspect, frameAspect);
+                scene.characterScale, imgAspect, frameAspect, heightFrac);
         RectF rect = new RectF(
                 area.left + (float) r[0] * area.width(),
                 area.top + (float) r[1] * area.height(),

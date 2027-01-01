@@ -13,7 +13,7 @@ import { countIn, levelDb, micErrorMessage, startCapture, tunerReading, type Rec
 import { applyTheme, initialTheme, type ThemeDef } from "./app/themes";
 import { renderThumbnail, renderVideo } from "./app/video";
 import {
-  normalizeUtaite, runFinish, safeFileBase, type UtaiteState, type UtaiteStep,
+  findVocalLane, normalizeUtaite, runFinish, safeFileBase, type UtaiteState, type UtaiteStep,
 } from "./app/utaite";
 import { UtaitePanel } from "./components/UtaitePanel";
 import { LcdWave } from "./components/LcdWave";
@@ -124,28 +124,40 @@ export default function App() {
       }
       if (hash.has("demo")) { loadDemo(); }
       else {
-        const auto = await loadProject(AUTOSAVE_ID).catch(() => null);
+        // 自動保存の読み込みが遅くても初回案内を待たせない
+        const auto = await Promise.race([
+          loadProject(AUTOSAVE_ID).catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 1500)),
+        ]);
         if (auto && auto.project.tracks.some((t) => t.clips.length)) {
           setProject(auto.project);
           setSelectedId(auto.project.tracks[0]?.id ?? null);
           notify("自動保存から復元しました");
+        } else if (!localStorage.getItem("utaite-welcomed")) {
+          // 初回起動: 説明なしで到達できるよう歌ってみたフロー（簡易）を開く
+          localStorage.setItem("utaite-welcomed", "1");
+          setUtaiteOpen(true);
         }
       }
       if (hash.has("utaite")) {
-        const step = Math.max(1, Math.min(5, Number(hash.get("utaite")) || 1)) as UtaiteStep;
+        const legacy = { 1: "sing", 2: "sing", 3: "finish", 4: "video", 5: "post" } as const;
+        const raw = hash.get("utaite") ?? "";
+        const step = (["sing", "finish", "video", "post"].includes(raw)
+          ? raw : legacy[Math.max(1, Math.min(5, Number(raw) || 1)) as 1 | 2 | 3 | 4 | 5]) as UtaiteStep;
         setTimeout(() => {
           const cur = projectRef.current;
-          const base = normalizeUtaite(cur.utaite, cur.name);
+          const base = normalizeUtaite(cur.utaite);
           const next: AppProject = {
             ...cur,
             utaite: {
               ...base, step,
-              title: !base.title || base.title === cur.name ? "歓喜の歌" : base.title,
-              lyrics: base.lyrics || "晴れたる青空\n漂う雲よ\n小鳥は歌えり\n林に森に\n心はほがらか\n喜び満ちて\n見交わす我らの\n明るき笑顔",
-              finished: step >= 4 ? true : base.finished,
+              mode: hash.get("mode") === "detail" ? "detail" : hash.get("mode") === "simple" ? "simple" : base.mode,
+              title: hash.has("demo") && (!base.title || base.title === cur.name) ? "歓喜の歌" : base.title,
+              lyrics: base.lyrics || (hash.has("demo") ? "晴れたる青空\n漂う雲よ\n小鳥は歌えり\n林に森に\n心はほがらか\n喜び満ちて\n見交わす我らの\n明るき笑顔" : ""),
+              finished: step === "video" || step === "post" ? true : base.finished,
               videoStyle: (hash.get("style") as UtaiteState["videoStyle"]) || base.videoStyle,
               aspect: (hash.get("aspect") as UtaiteState["aspect"]) || base.aspect,
-              character: { ...base.character, imageDataUrl: base.character.imageDataUrl ?? demoCharacterDataUrl() },
+              character: { ...base.character, imageDataUrl: base.character.imageDataUrl ?? (hash.has("demo") ? demoCharacterDataUrl() : null) },
             },
           };
           projectRef.current = next;
@@ -263,7 +275,11 @@ export default function App() {
       nextLane = { ...lane, clips: [clip], takes };
       notify(`録音完了（${fmtTime(channels[0].length / sampleRate)}）`);
     }
-    update({ ...p, tracks: p.tracks.map((t) => (t.id === lane.id ? nextLane : t)) }, "録音");
+    update({
+      ...p,
+      tracks: p.tracks.map((t) => (t.id === lane.id ? nextLane : t)),
+      utaite: p.utaite ? { ...normalizeUtaite(p.utaite), finished: false } : p.utaite,
+    }, "録音");
   }, [loopRec, notify, stopPlayback, update]);
 
   const toggleRecord = useCallback(async () => {
@@ -346,10 +362,10 @@ export default function App() {
         }
         update({ ...p, tracks }, "伴奏取り込み");
         setSelectedId(lane.id);
-      } else { notify(`トラック上限（${MAX_TRACKS}本）のため取り込めません`); return; }
+      } else { notify("これ以上ファイルを取り込めません。スタジオで不要なトラックを消してください"); return; }
       notify(`「${file.name}」を取り込みました`);
-    } catch (e) {
-      notify(`読み込めませんでした: ${e instanceof Error ? e.message : e}`);
+    } catch {
+      notify("このファイルは読み込めませんでした。MP3・WAV・M4A形式の伴奏ファイルを選んでください（動画ファイルは使えません）");
     }
   }, [notify, update]);
 
@@ -363,10 +379,18 @@ export default function App() {
       lane.clips = [clipFromChannels(s.name, s.channels, s.sampleRate, 0)];
       return lane;
     });
-    update({ ...newProject("デモ（歓喜の歌）"), bpm: demo.bpm, tracks }, "デモ生成");
+    const mode = normalizeUtaite(projectRef.current.utaite).mode;
+    update({
+      ...newProject("デモ（歓喜の歌）"), bpm: demo.bpm, tracks,
+      utaite: {
+        ...normalizeUtaite(undefined, "歓喜の歌"), mode, step: "sing",
+        title: "歓喜の歌",
+        lyrics: "晴れたる青空\n漂う雲よ\n小鳥は歌えり\n林に森に\n心はほがらか\n喜び満ちて\n見交わす我らの\n明るき笑顔",
+      },
+    }, "デモ生成");
     setSelectedId(tracks[0]?.id ?? null);
     setPlayhead(0);
-    notify("合成デモボーカルを生成しました。ピッチ編集で補正を試せます");
+    notify("デモ曲を用意しました。「次へ」で見た目と投稿まで試せます");
   }, [notify, update]);
 
   const onPlateClick = () => {
@@ -429,8 +453,8 @@ export default function App() {
       } else {
         const video = await renderVideo(p, {
           style: opts.videoStyle, aspect: opts.aspect,
-          state: normalizeUtaite(p.utaite, p.name),
-          onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+          state: normalizeUtaite(p.utaite),
+          onProgress: (r) => setBusy(`動画を作っています ${Math.round(r * 100)}%（曲の長さほどかかります）`),
         });
         notify(`保存しました: ${await saveBytes(video.bytes, `${p.name}.${video.ext}`, video.mime)}`);
       }
@@ -482,13 +506,13 @@ export default function App() {
   };
 
   /* ---- 歌ってみたフロー ---- */
-  const utaiteState = normalizeUtaite(project.utaite, project.name);
+  const utaiteState = normalizeUtaite(project.utaite);
   const patchUtaite = useCallback((patch: Partial<UtaiteState>) => {
     const p = projectRef.current;
     const next: AppProject = {
       ...p,
       name: patch.title?.trim() ? patch.title.trim() : p.name,
-      utaite: { ...normalizeUtaite(p.utaite, p.name), ...patch },
+      utaite: { ...normalizeUtaite(p.utaite), ...patch },
     };
     projectRef.current = next;
     setProject(next);
@@ -519,13 +543,14 @@ export default function App() {
 
   const utaiteFinish = useCallback(() => {
     const p = projectRef.current;
-    const state = normalizeUtaite(p.utaite, p.name);
-    setBusy("仕上げ中…（ピッチ補正→ハモリ→ミックス→マスター）");
+    const state = normalizeUtaite(p.utaite);
+    setBusy("仕上げています…少し待ってください");
     // 解析・ハモリ生成で一瞬固まるため、表示を出してから実行する。
     setTimeout(() => {
       try {
         const result = runFinish(p, {
           harmonyUpper: state.harmonyUpper, harmonyLower: state.harmonyLower,
+          correction: state.pitchCorrection,
         });
         const next: AppProject = {
           ...result.project,
@@ -536,7 +561,7 @@ export default function App() {
         notify(result.summary);
         startPlayback(0);
       } catch (e) {
-        notify(`仕上げできませんでした: ${e instanceof Error ? e.message : e}`);
+        notify(e instanceof Error ? e.message : "仕上げできませんでした。もう一度試してください");
       } finally { setBusy(null); }
     }, 30);
   }, [notify, startPlayback, update]);
@@ -546,55 +571,55 @@ export default function App() {
 
   const utaiteExportVideo = useCallback(async () => {
     const p = projectRef.current;
-    const state = normalizeUtaite(p.utaite, p.name);
-    setBusy("動画レンダリング中 0%（実時間）");
+    const state = normalizeUtaite(p.utaite);
+    setBusy("動画を作っています 0%（曲の長さほどかかります）");
     try {
       const video = await renderVideo(p, {
         state,
-        onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+        onProgress: (r) => setBusy(`動画を作っています ${Math.round(r * 100)}%（曲の長さほどかかります）`),
       });
       lastVideoRef.current = { ...video, key: videoKeyOf(state) };
       notify(`保存しました: ${await saveBytes(video.bytes, `${safeFileBase(state.title || p.name)}.${video.ext}`, video.mime)}`);
     } catch (e) {
-      notify(`動画書き出し失敗: ${e instanceof Error ? e.message : e}`);
+      notify(`動画を保存できませんでした。もう一度試してください（${e instanceof Error ? e.message : e}）`);
     } finally { setBusy(null); }
   }, [notify]);
 
   const utaiteMakeThumbnail = useCallback(async () => {
     const p = projectRef.current;
-    const state = normalizeUtaite(p.utaite, p.name);
+    const state = normalizeUtaite(p.utaite);
     try {
       const thumb = await renderThumbnail(p, state);
       thumbnailRef.current = thumb.bytes;
       setThumbnailUrl(thumb.dataUrl);
     } catch (e) {
-      notify(`サムネイル生成失敗: ${e instanceof Error ? e.message : e}`);
+      notify(`サムネイルを作れませんでした（${e instanceof Error ? e.message : e}）`);
     }
   }, [notify]);
 
   const utaiteSaveThumbnail = useCallback(async () => {
     const p = projectRef.current;
-    const state = normalizeUtaite(p.utaite, p.name);
+    const state = normalizeUtaite(p.utaite);
     try {
       if (!thumbnailRef.current) await utaiteMakeThumbnail();
       if (!thumbnailRef.current) return;
       notify(`保存しました: ${await saveBytes(thumbnailRef.current, `${safeFileBase(state.title || p.name)}-thumbnail.png`, "image/png")}`);
     } catch (e) {
-      notify(`保存失敗: ${e instanceof Error ? e.message : e}`);
+      notify(`保存できませんでした。もう一度試してください（${e instanceof Error ? e.message : e}）`);
     }
   }, [notify, utaiteMakeThumbnail]);
 
   const utaiteSavePostSet = useCallback(async (postText: string) => {
     const p = projectRef.current;
-    const state = normalizeUtaite(p.utaite, p.name);
+    const state = normalizeUtaite(p.utaite);
     const base = safeFileBase(state.title || p.name);
-    setBusy("投稿セットを作成中…");
+    setBusy("投稿セットを作っています…");
     try {
       let video = lastVideoRef.current;
       if (!video || video.key !== videoKeyOf(state)) {
         const rendered = await renderVideo(p, {
           state,
-          onProgress: (r) => setBusy(`動画レンダリング中 ${Math.round(r * 100)}%（実時間）`),
+          onProgress: (r) => setBusy(`動画を作っています ${Math.round(r * 100)}%（曲の長さほどかかります）`),
         });
         video = { ...rendered, key: videoKeyOf(state) };
         lastVideoRef.current = video;
@@ -609,7 +634,7 @@ export default function App() {
       ]);
       notify(`保存しました: ${await saveBytes(zip, `${base}-投稿セット.zip`, "application/zip")}`);
     } catch (e) {
-      notify(`投稿セット保存失敗: ${e instanceof Error ? e.message : e}`);
+      notify(`投稿セットを保存できませんでした。もう一度試してください（${e instanceof Error ? e.message : e}）`);
     } finally { setBusy(null); }
   }, [notify]);
 
@@ -711,8 +736,8 @@ export default function App() {
             onChange={(e) => update({ ...project, bpm: Math.max(40, Math.min(240, Number(e.target.value) || 120)) })} />
         </div>
         <span className="spacer" />
-        <Key variant="accent-on" onClick={() => setUtaiteOpen(true)}
-          title="伴奏→録音→仕上げ→動画→投稿まで一気通貫">
+        <Key variant="accent-on" className="utaite-entry" onClick={() => setUtaiteOpen(true)}
+          title="伴奏を入れて歌って投稿まで">
           歌ってみたを作る
         </Key>
         {([["track", "トラック調整"], ["export", "書き出し"], ["project", "プロジェクト"], ["settings", "設定"]] as [PanelTab, string][])
@@ -884,10 +909,15 @@ export default function App() {
           status={status}
           thumbnailUrl={thumbnailUrl}
           onImportAccompaniment={(f) => void importAudioFile(f, true)}
+          onLoadDemo={loadDemo}
           onTogglePlay={togglePlay}
           onToggleRecord={() => void utaiteRecord()}
           onFinish={utaiteFinish}
           onUndo={undo}
+          onVocalVolume={(db) => {
+            const lane = findVocalLane(projectRef.current);
+            if (lane) patchLane({ ...lane, volumeDb: db });
+          }}
           onAdoptTake={(laneId, takeId) => {
             const lane = projectRef.current.tracks.find((t) => t.id === laneId);
             if (lane) adoptTake(lane, takeId);
@@ -925,7 +955,7 @@ export default function App() {
               <tr><td>LCDドラッグ</td><td>範囲選択（パンチイン / ループ / コンピング用）</td></tr>
               <tr><td>LCD黄ハンドル</td><td>選択トラックのトリム</td></tr>
               <tr><td>ファイルドロップ</td><td>伴奏取り込み / 受け渡しzip読み込み</td></tr>
-              <tr><td>歌ってみたを作る</td><td>伴奏→録音→仕上げ→動画→投稿の一気通貫フロー（立ち絵・字幕・投稿セット付き）</td></tr>
+              <tr><td>歌ってみたを作る</td><td>簡易3画面（歌う→見た目→投稿）。詳細モードで全調整</td></tr>
             </tbody></table>
             <p className="note" style={{ marginTop: 10 }}>
               録音はカウントイン後に始まります。範囲を選んでから録音するとパンチイン、
@@ -942,38 +972,98 @@ export default function App() {
   );
 }
 
-/** デモ表示用の合成立ち絵（#demo&utaite のスクショ確認用。通常利用では使わない）。 */
+/**
+ * デモ表示用の抽象モチーフ（#demo&utaite のスクショ確認用。通常利用では使わない）。
+ * 特定の人物を描かない: コンデンサーマイク＋ポップガード＋ヘッドホン＋波形リング。
+ * 顔・髪・体・肌色は一切なし。基調は黒・グレー・白で、アクセントは録音ランプの赤一点。
+ */
 function demoCharacterDataUrl(): string {
   const canvas = document.createElement("canvas");
   canvas.width = 480; canvas.height = 720;
   const g = canvas.getContext("2d")!;
   g.clearRect(0, 0, 480, 720);
-  // 体（紫のパーカー）
-  g.fillStyle = "#6D28D9";
-  g.beginPath();
-  g.moveTo(120, 720); g.quadraticCurveTo(110, 430, 190, 380);
-  g.lineTo(290, 380); g.quadraticCurveTo(370, 430, 360, 720);
-  g.closePath(); g.fill();
-  g.fillStyle = "#4C1D95";
-  g.fillRect(228, 400, 24, 320);
-  // 顔
-  g.fillStyle = "#F6D7C3";
-  g.beginPath(); g.arc(240, 260, 105, 0, Math.PI * 2); g.fill();
-  // 髪
+  const cx = 240, cy = 290;
+  // 波形リング（放射状のバー）
+  g.lineCap = "round";
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2;
+    const len = 16 + 26 * Math.abs(Math.sin(i * 2.7)) * Math.abs(Math.cos(i * 0.9));
+    const r0 = 162, r1 = r0 + len;
+    g.strokeStyle = i % 4 === 0 ? "#B9B9C2" : "#7C7C86";
+    g.lineWidth = 7;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
+    g.lineTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+    g.stroke();
+  }
+  // ヘッドホン（バンド＋イヤーカップ。頭は描かない）
+  g.strokeStyle = "#3A3A42"; g.lineWidth = 17;
+  g.beginPath(); g.arc(cx, cy, 128, Math.PI * 1.08, Math.PI * 1.92); g.stroke();
+  for (const sx of [-1, 1]) {
+    const ex = cx + sx * 128;
+    g.fillStyle = "#26262C";
+    g.beginPath(); g.roundRect(ex - 19, cy - 48, 38, 96, 17); g.fill();
+    g.fillStyle = "#55555E";
+    g.beginPath(); g.roundRect(ex - 19 + (sx < 0 ? 22 : 4), cy - 34, 12, 68, 6); g.fill();
+  }
+  // ポップガード（左手前の円形フィルター＋グースネック）
+  g.strokeStyle = "#3A3A42"; g.lineWidth = 8;
+  g.beginPath(); g.moveTo(150, 560); g.quadraticCurveTo(96, 430, 118, 318); g.stroke();
+  g.fillStyle = "rgba(170,170,182,0.20)";
+  g.beginPath(); g.arc(126, 252, 64, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = "#2E2E35"; g.lineWidth = 10;
+  g.beginPath(); g.arc(126, 252, 64, 0, Math.PI * 2); g.stroke();
+  g.strokeStyle = "rgba(190,190,200,0.55)"; g.lineWidth = 2;
+  for (let d = -48; d <= 48; d += 16) {
+    const half = Math.sqrt(64 * 64 - d * d) - 4;
+    g.beginPath(); g.moveTo(126 + d, 252 - half); g.lineTo(126 + d, 252 + half); g.stroke();
+    g.beginPath(); g.moveTo(126 - half, 252 + d); g.lineTo(126 + half, 252 + d); g.stroke();
+  }
+  // スタンド（ポール＋丸ベース＋ケーブル）
+  g.strokeStyle = "#3A3A42"; g.lineWidth = 13;
+  g.beginPath(); g.moveTo(cx, 428); g.lineTo(cx, 646); g.stroke();
   g.fillStyle = "#26262C";
-  g.beginPath(); g.arc(240, 225, 112, Math.PI * 0.95, Math.PI * 2.05); g.fill();
-  g.fillRect(128, 210, 34, 190); g.fillRect(318, 210, 34, 190);
-  // 目・口
-  g.fillStyle = "#1B1B1F";
-  g.beginPath(); g.arc(200, 270, 10, 0, Math.PI * 2); g.fill();
-  g.beginPath(); g.arc(280, 270, 10, 0, Math.PI * 2); g.fill();
-  g.beginPath(); g.ellipse(240, 322, 16, 22, 0, 0, Math.PI * 2); g.fill();
-  // マイク
-  g.strokeStyle = "#3A3A42"; g.lineWidth = 14;
-  g.beginPath(); g.moveTo(360, 640); g.lineTo(310, 400); g.stroke();
-  g.fillStyle = "#3A3A42";
-  g.beginPath(); g.arc(305, 375, 34, 0, Math.PI * 2); g.fill();
-  g.fillStyle = "#A78BFA";
-  g.beginPath(); g.arc(305, 375, 34, Math.PI, Math.PI * 2); g.fill();
+  g.beginPath(); g.ellipse(cx, 656, 96, 15, 0, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = "#55555E"; g.lineWidth = 6;
+  g.beginPath(); g.moveTo(cx + 18, 430);
+  g.quadraticCurveTo(cx + 92, 520, cx + 60, 648); g.stroke();
+  // ショックマウント
+  g.strokeStyle = "#55555E"; g.lineWidth = 9;
+  g.beginPath(); g.ellipse(cx, 372, 62, 22, 0, 0, Math.PI * 2); g.stroke();
+  g.lineWidth = 7;
+  g.beginPath(); g.moveTo(cx - 58, 362); g.lineTo(cx - 36, 322); g.stroke();
+  g.beginPath(); g.moveTo(cx + 58, 362); g.lineTo(cx + 36, 322); g.stroke();
+  // コンデンサーマイク本体
+  g.fillStyle = "#1F1F24";
+  g.beginPath(); g.roundRect(cx - 37, 178, 74, 240, 37); g.fill();
+  g.save();
+  g.beginPath(); g.roundRect(cx - 37, 178, 74, 240, 37); g.clip();
+  g.strokeStyle = "#6E6E78"; g.lineWidth = 3;
+  for (let y = 196; y <= 292; y += 12) {
+    g.beginPath(); g.moveTo(cx - 37, y); g.lineTo(cx + 37, y); g.stroke();
+  }
+  for (let x = -24; x <= 24; x += 12) {
+    g.beginPath(); g.moveTo(cx + x, 178); g.lineTo(cx + x, 300); g.stroke();
+  }
+  g.fillStyle = "#33333B"; g.fillRect(cx - 37, 300, 74, 10);
+  g.restore();
+  g.strokeStyle = "#0E0E11"; g.lineWidth = 4;
+  g.beginPath(); g.roundRect(cx - 37, 178, 74, 240, 37); g.stroke();
+  // 録音ランプ（アクセント一点）
+  g.fillStyle = "#E5484D";
+  g.beginPath(); g.arc(cx, 348, 8, 0, Math.PI * 2); g.fill();
+  // 音符
+  const note = (x: number, y: number, s: number) => {
+    g.fillStyle = "#9A9AA3";
+    g.beginPath(); g.ellipse(x, y, 15 * s, 11 * s, -0.35, 0, Math.PI * 2); g.fill();
+    g.fillRect(x + 12 * s, y - 58 * s, 5 * s, 58 * s);
+    g.beginPath();
+    g.moveTo(x + 12 * s, y - 58 * s);
+    g.quadraticCurveTo(x + 38 * s, y - 48 * s, x + 34 * s, y - 22 * s);
+    g.quadraticCurveTo(x + 26 * s, y - 38 * s, x + 12 * s, y - 40 * s);
+    g.closePath(); g.fill();
+  };
+  note(372, 128, 1);
+  note(88, 512, 0.8);
   return canvas.toDataURL("image/png");
 }
