@@ -359,6 +359,34 @@ public final class Material {
         return theme.chassis;
     }
 
+
+    /**
+     * Metal faceplate sheen: a broad diagonal light band with a
+     * darker fall-off either side, the way brushed silver / champagne
+     * gold answers light. Resin bases keep the gentler single sheen
+     * drawn inline. Warm tint for gold, neutral for silver.
+     */
+    private static void drawMetalSheen(Canvas canvas, RectF r,
+                                       Themes.Theme theme) {
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int hiR = theme.metalWarm ? 255 : 255;
+        int hiG = theme.metalWarm ? 242 : 255;
+        int hiB = theme.metalWarm ? 214 : 255;
+        paint.setShader(new LinearGradient(r.left, r.top,
+                r.right, r.bottom,
+                new int[]{Color.argb(18, 0, 0, 0),
+                        Color.argb(64, hiR, hiG, hiB),
+                        Color.argb(10, 255, 255, 255),
+                        Color.argb(46, 0, 0, 0),
+                        Color.argb(30, hiR, hiG, hiB),
+                        Color.argb(26, 0, 0, 0)},
+                new float[]{0f, 0.28f, 0.46f, 0.66f, 0.86f, 1f},
+                Shader.TileMode.CLAMP));
+        paint.setDither(true);
+        canvas.drawRect(r, paint);
+        paint.setShader(null);
+    }
+
     /**
      * Full-screen chassis: matte gradient, fine grain, side walls in
      * shade, a seam line inset from each edge, top edge light. The
@@ -381,6 +409,7 @@ public final class Material {
                 canvas.drawRect(b, paint);
                 paint.setShader(null);
                 drawGrain(canvas, new RectF(b), 0, theme.dark ? 134 : 118);
+                if (theme.metal) drawMetalSheen(canvas, new RectF(b), theme);
                 // Broad diagonal sheen: light raking across the plate
                 // from the upper left, so the resin answers the light
                 // instead of reading as a flat vertical gradient.
@@ -472,6 +501,15 @@ public final class Material {
                 canvas.drawRoundRect(r, radius, radius, paint);
                 paint.setShader(null);
                 drawGrain(canvas, r, radius, theme.dark ? 124 : 108);
+                if (theme.metal) {
+                    canvas.save();
+                    Path plateClip = new Path();
+                    plateClip.addRoundRect(r, radius, radius,
+                            Path.Direction.CW);
+                    canvas.clipPath(plateClip);
+                    drawMetalSheen(canvas, r, theme);
+                    canvas.restore();
+                }
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(1f, density));
                 paint.setColor(shift(chassisColor(theme),
@@ -793,6 +831,9 @@ public final class Material {
                         Path.Direction.CW);
                 canvas.clipPath(faceClip);
                 canvas.drawRect(face, paint);
+                if (theme.metal && kind == 0 && enabled) {
+                    drawMetalSheen(canvas, face, theme);
+                }
                 canvas.restore();
                 paint.setShader(null);
                 // Rim: light on top edge, shade on the lower inner edge.
@@ -1610,6 +1651,28 @@ public final class Material {
                 canvas.drawRoundRect(face, radius, radius, paint);
                 paint.setShader(null);
                 drawGrain(canvas, face, radius, 96);
+                if (theme.metal) {
+                    canvas.save();
+                    Path swatchClip = new Path();
+                    swatchClip.addRoundRect(face, radius, radius,
+                            Path.Direction.CW);
+                    canvas.clipPath(swatchClip);
+                    drawMetalSheen(canvas, face, theme);
+                    canvas.restore();
+                }
+                // Accent bar down the left edge: the accent reads at
+                // swatch size, not only as a dot.
+                canvas.save();
+                Path barClip = new Path();
+                barClip.addRoundRect(face, radius, radius,
+                        Path.Direction.CW);
+                canvas.clipPath(barClip);
+                paint.setColor(theme.accent);
+                canvas.drawRect(face.left, face.top,
+                        face.left + Math.max(density * 4,
+                                face.width() * 0.14f),
+                        face.bottom, paint);
+                canvas.restore();
                 // Bezel chip, top-right corner.
                 float chip = density * 9;
                 paint.setColor(theme.bezel);

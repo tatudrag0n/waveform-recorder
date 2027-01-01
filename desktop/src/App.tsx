@@ -45,7 +45,7 @@ export default function App() {
   const [project, setProject] = useState<AppProject>(() => newProject());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [panel, setPanel] = useState<PanelTab>("track");
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [pitchLaneId, setPitchLaneId] = useState<string | null>(null);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -122,9 +122,16 @@ export default function App() {
     (async () => {
       const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
       if (hash.get("theme")) {
-        const { THEMES } = await import("./app/themes");
-        const t = THEMES.find((x) => x.name === hash.get("theme"));
-        if (t) setTheme(t);
+        // 撮影用: #theme=silver-red / 旧名 #theme=黒×紫 の両方を受ける
+        const { composeTheme, migrateLegacyThemeName, BASES, ACCENTS } =
+          await import("./app/themes");
+        const raw = hash.get("theme")!;
+        const legacy = migrateLegacyThemeName(raw);
+        const [b, a] = raw.split("-");
+        if (legacy) setTheme(composeTheme(legacy.base, legacy.accent));
+        else if (BASES.some((x) => x.id === b) && ACCENTS.some((x) => x.id === a)) {
+          setTheme(composeTheme(b as never, a as never));
+        }
       }
       if (hash.has("demo")) { loadDemo(); }
       else {
@@ -804,7 +811,7 @@ export default function App() {
           title="伴奏を入れて歌って投稿まで">
           歌ってみたを作る
         </Key>
-        {([["track", "トラック調整"], ["export", "書き出し"], ["project", "プロジェクト"], ["settings", "設定"]] as [PanelTab, string][])
+        {([["track", "音の調整"], ["export", "書き出し"], ["project", "プロジェクト"], ["settings", "設定"]] as [PanelTab, string][])
           .map(([tab, label]) => (
             <Key key={tab} variant={panelOpen && panel === tab ? "accent-on" : ""}
               onClick={() => { if (panel === tab) setPanelOpen(!panelOpen); else { setPanel(tab); setPanelOpen(true); } }}>
@@ -825,11 +832,11 @@ export default function App() {
               {recording ? "● REC" : playing ? "▶ PLAY" : "■ STOP"}
             </span>
             <div className="lcd-meta">
-              <span>ARM <b>{armedLane?.name ?? "なし"}</b></span>
-              {recording && <span>LEVEL <b>{Number.isFinite(meter.db) ? `${meter.db.toFixed(0)}dB` : "-∞"}</b></span>}
-              {recording && meter.note && <span>TUNER <b>{meter.note}</b></span>}
-              <span>LEN <b>{fmtTime(duration)}</b></span>
-              {selection && <span>SEL <b>{fmtTime(selection.start)}-{fmtTime(selection.end)}</b></span>}
+              <span>録音先 <b>{armedLane?.name ?? "なし"}</b></span>
+              {recording && <span>音量 <b>{Number.isFinite(meter.db) ? `${meter.db.toFixed(0)}dB` : "-∞"}</b></span>}
+              {recording && meter.note && <span>音程 <b>{meter.note}</b></span>}
+              <span>長さ <b>{fmtTime(duration)}</b></span>
+              {selection && <span>選択 <b>{fmtTime(selection.start)}-{fmtTime(selection.end)}</b></span>}
             </div>
           </div>
           <div className="meter"><div style={{ width: `${recording ? meterPct : 0}%` }} /></div>
@@ -851,6 +858,12 @@ export default function App() {
 
       <main className="main">
         <div className="lanes">
+          {!project.tracks.some((t) => t.clips.length) && (
+            <div className="ok-row">
+              <span className="ok-text">はじめての方は、右上の「歌ってみたを作る」からどうぞ。伴奏・歌詞・録音・投稿まで順番に進めます。</span>
+              <Key variant="accent-on" onClick={() => setUtaiteOpen(true)}>歌ってみたを作る</Key>
+            </div>
+          )}
           {project.tracks.map((lane, i) => (
             <LaneRow key={lane.id} lane={lane} index={i}
               selected={selectedLane?.id === lane.id}
@@ -879,7 +892,7 @@ export default function App() {
           <aside className="panel">
             <div className="panel-head">
               <span className="title">
-                {{ track: `トラック調整 — ${selectedLane?.name ?? ""}`, export: "書き出し", project: "プロジェクト", settings: "設定" }[panel]}
+                {{ track: `音の調整 — ${selectedLane?.name ?? ""}`, export: "書き出し", project: "プロジェクト", settings: "設定" }[panel]}
               </span>
               <span style={{ flex: 1 }} />
               <Key small onClick={() => setPanelOpen(false)}>閉じる</Key>
@@ -910,7 +923,6 @@ export default function App() {
                 })}
                 onDeleteSaved={(id) => void deleteProject(id).then(async () => setSaved(await listProjects()))}
                 onImportHandoff={() => void importHandoff()}
-                onImportAudio={() => void pickFile("audio/*,.wav,.mp3,.m4a,.flac,.ogg").then((f) => f && importAudioFile(f))}
               />
             )}
             {panel === "settings" && (

@@ -39,6 +39,14 @@ export function Toggle(props: { label: string; on: boolean; onChange: (on: boole
   );
 }
 
-export function Group(props: { title: string; children: ReactNode }) {
+export function Group(props: { title: string; children: ReactNode; collapsed?: boolean }) {
+  if (props.collapsed) {
+    return (
+      <details className="group group-collapsed">
+        <summary className="silk">{props.title}</summary>
+        {props.children}
+      </details>
+    );
+  }
   return <div className="group"><span className="silk">{props.title}</span>{props.children}</div>;
 }

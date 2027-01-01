@@ -32,13 +32,31 @@ android {
     namespace = "com.mct.waverec"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.mct.waverec"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "2.14.0"
+        versionCode = 27
+        versionName = "2.15.0"
+
+        // 文字起こし用 whisper.cpp（CPUのみ）。モデルは同梱しない。
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-O3"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     if (hasSigning) {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { THEMES, type ThemeDef } from "../app/themes";
+import { composeTheme, type ThemeDef } from "../app/themes";
+import { ThemeSwatches } from "./ThemeSwatches";
 import { fmtTime, projectDuration, type AppProject, type Lane } from "../app/model";
 import { AUTOMATION_RANGES } from "../dsp/automation";
 import { defaultCleanup } from "../dsp/cleanup";
@@ -43,7 +44,7 @@ export function TrackPanel(props: {
         <Toggle label="ローカット" on={fx.eq.hpfEnabled}
           onChange={(on) => patchFx({ eq: { ...fx.eq, enabled: true, hpfEnabled: on } })} />
       </Group>
-      <Group title="コンプ / ディエッサー">
+      <Group title="コンプ / ディエッサー" collapsed>
         <Toggle label="コンプ有効" on={fx.comp.enabled}
           onChange={(on) => patchFx({ comp: { ...fx.comp, enabled: on } })} />
         <Slider label="しきい値" value={fx.comp.threshold} min={-50} max={0} step={0.5} format={(v) => `${v.toFixed(0)}dB`}
@@ -56,19 +57,19 @@ export function TrackPanel(props: {
           format={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => patchFx({ comp: { ...fx.comp, enabled: true, deEsserAmount: v } })} />
       </Group>
-      <Group title="サチュレーション / ダブラー">
+      <Group title="サチュレーション / ダブラー" collapsed>
         <Slider label="歪み量" value={fx.sat.drive} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => patchFx({ sat: { ...fx.sat, enabled: v > 0.01, drive: v, mix: Math.min(1, v + 0.2) } })} />
         <Slider label="ダブラー" value={fx.mod.mix} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => patchFx({ mod: { ...fx.mod, enabled: v > 0.01, mode: "doubler", mix: v } })} />
       </Group>
-      <Group title="空間系センド">
+      <Group title="空間系センド" collapsed>
         <Slider label="リバーブ" value={lane.sendReverb} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => props.onChange({ ...lane, sendReverb: v })} />
         <Slider label="ディレイ" value={lane.sendDelay} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`}
           onChange={(v) => props.onChange({ ...lane, sendDelay: v })} />
       </Group>
-      <Group title="クリーンアップ">
+      <Group title="クリーンアップ" collapsed>
         <Toggle label="有効" on={cleanup.enabled} onChange={(on) => patchCleanup({ enabled: on })} />
         <Slider label="ゲート" value={cleanup.gateThresholdDb} min={-80} max={-20} step={1} format={(v) => `${v.toFixed(0)}dB`}
           onChange={(v) => patchCleanup({ enabled: true, gateThresholdDb: v })} />
@@ -79,7 +80,7 @@ export function TrackPanel(props: {
         <Toggle label="無音区間を切る" on={cleanup.silenceGate}
           onChange={(on) => patchCleanup({ enabled: true, silenceGate: on })} />
       </Group>
-      <Group title="オートメーション">
+      <Group title="オートメーション" collapsed>
         <div className="btn-row">
           {([["volumeDb", "音量"], ["pan", "パン"], ["sendReverb", "リバーブ"], ["sendDelay", "ディレイ"]] as [AutomationParam, string][])
             .map(([p, label]) => (
@@ -91,7 +92,7 @@ export function TrackPanel(props: {
           onChange={props.onChange} />
         <p className="note">クリックで点追加、ドラッグで移動、右クリックで削除。再生と書き出しに反映されます。</p>
       </Group>
-      <Group title={`テイク（${lane.takes.length}）`}>
+      <Group title={`テイク（${lane.takes.length}）`} collapsed>
         {lane.takes.length === 0 && <p className="note">録音するとテイクがここに溜まります。</p>}
         {lane.takes.map((t) => (
           <div className="take-row" key={t.id}>
@@ -197,14 +198,21 @@ export function ExportPanel(props: {
   onProfileMaster: (profileId: string) => void;
 }) {
   const [normalize, setNormalize] = useState(true);
-  const [videoStyle, setVideoStyle] = useState<"waveform" | "tracks">("waveform");
-  const [aspect, setAspect] = useState<"9:16" | "16:9" | "1:1">("9:16");
   const m = props.project.master;
-  const opts = { normalize, videoStyle, aspect };
+  const opts = { normalize, videoStyle: "waveform" as const, aspect: "9:16" as const };
   const dis = !!props.busy;
   return (
     <div className="panel-body">
-      <Group title="マスター">
+      <Group title="音声書き出し">
+        <div className="btn-row">
+          <Key variant="primary" disabled={dis} onClick={() => props.onExport("wav", opts)}>WAV</Key>
+          <Key disabled={dis} onClick={() => props.onExport("mp3", opts)}>MP3</Key>
+          <Key disabled={dis} onClick={() => props.onExport("stems", opts)}>ステムzip</Key>
+          <Key disabled={dis} onClick={() => props.onExport("midi", opts)}>MIDI</Key>
+        </div>
+        <p className="note">MIDIは選択中トラックの音符を書き出します。動画は「歌ってみたを作る」の投稿画面から保存します。</p>
+      </Group>
+      <Group title="音量の仕上げ（マスター）" collapsed>
         <Slider label="目標" value={m.targetLufs ?? -8.5} min={-20} max={-5} step={0.1}
           format={(v) => `${v.toFixed(1)} LUFS`}
           onChange={(v) => props.onMasterChange({ targetLufs: v })} />
@@ -225,33 +233,11 @@ export function ExportPanel(props: {
         </div>
         <p className="note">正規化は真ピーク-1dBTPを上限に目標LUFSへ寄せます。</p>
       </Group>
-      <Group title="音声書き出し">
-        <div className="btn-row">
-          <Key variant="primary" disabled={dis} onClick={() => props.onExport("wav", opts)}>WAV</Key>
-          <Key disabled={dis} onClick={() => props.onExport("mp3", opts)}>MP3</Key>
-          <Key disabled={dis} onClick={() => props.onExport("stems", opts)}>ステムzip</Key>
-          <Key disabled={dis} onClick={() => props.onExport("midi", opts)}>MIDI</Key>
-        </div>
-        <p className="note">MIDIは選択中トラックの音符を書き出します。</p>
-      </Group>
-      <Group title="受け渡し（HanautAI）">
+      <Group title="受け渡し（HanautAI）" collapsed>
         <div className="btn-row">
           <Key disabled={dis} onClick={() => props.onExport("handoff", opts)}>受け渡しzipを書き出す</Key>
         </div>
         <p className="note">project.json＋tracks/*.wav のzip。読み込みはプロジェクトパネルから。</p>
-      </Group>
-      <Group title="動画書き出し">
-        <div className="btn-row">
-          <Key small variant={videoStyle === "waveform" ? "accent-on" : ""} onClick={() => setVideoStyle("waveform")}>波形</Key>
-          <Key small variant={videoStyle === "tracks" ? "accent-on" : ""} onClick={() => setVideoStyle("tracks")}>トラック映像</Key>
-          {(["9:16", "16:9", "1:1"] as const).map((a) => (
-            <Key key={a} small variant={aspect === a ? "accent-on" : ""} onClick={() => setAspect(a)}>{a}</Key>
-          ))}
-        </div>
-        <div className="btn-row" style={{ marginTop: 6 }}>
-          <Key variant="primary" disabled={dis} onClick={() => props.onExport("video", opts)}>動画を書き出す</Key>
-        </div>
-        <p className="note">Canvas＋MediaRecorderの実時間レンダリングです（曲の長さだけかかります）。形式は環境依存で、mp4が使える環境ではmp4、通常はwebmになります。</p>
       </Group>
       {props.busy && <p className="note">{props.busy}</p>}
     </div>
@@ -268,7 +254,6 @@ export function ProjectPanel(props: {
   onOpen: (id: string) => void;
   onDeleteSaved: (id: string) => void;
   onImportHandoff: () => void;
-  onImportAudio: () => void;
 }) {
   return (
     <div className="panel-body">
@@ -279,7 +264,6 @@ export function ProjectPanel(props: {
         <div className="btn-row" style={{ marginTop: 6 }}>
           <Key variant="primary" onClick={props.onSave}>保存</Key>
           <Key onClick={props.onNew}>新規</Key>
-          <Key onClick={props.onImportAudio}>伴奏を取り込む</Key>
           <Key onClick={props.onImportHandoff}>受け渡しzipを開く</Key>
         </div>
         <p className="note">自動保存が常時走っています（この端末内）。保存ボタンは名前付きで残します。</p>
@@ -324,16 +308,15 @@ export function SettingsPanel(props: {
   return (
     <div className="panel-body">
       <Group title="本体カラー">
-        <div className="theme-grid">
-          {THEMES.map((t) => (
-            <button key={t.name} className={`theme-chip ${props.theme.name === t.name ? "sel" : ""}`}
-              style={{ background: t.chassis, color: t.text }}
-              onClick={() => props.onTheme(t)}>{t.name}</button>
-          ))}
-        </div>
-        <p className="note">筐体・キー・シルク・ベゼルまで丸ごと色が変わります。</p>
+        <p className="silk" style={{ marginBottom: 4 }}>ベース</p>
+        <ThemeSwatches base={props.theme.baseId} accent={props.theme.accentId}
+          onChange={(base, accent) => props.onTheme(composeTheme(base, accent))} />
+        <p className="note">
+          現在：{props.theme.name}。ベースは筐体・キー・シルク・ベゼルの色、
+          アクセントは選択中やスイッチなどの差し色です。組み合わせは自由です。
+        </p>
       </Group>
-      <Group title="MCPリモート接続（AI連携）">
+      <Group title="AIアシスト連携（MCPリモート接続）" collapsed>
         <Toggle label="リモート接続を有効にする" on={props.relayOn} onChange={props.onRelayToggle} />
         <p className="note" style={{ marginTop: 4 }}>状態: {statusText}</p>
         <p className="silk" style={{ marginTop: 8 }}>接続URL（トークン入り）</p>

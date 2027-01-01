@@ -55,6 +55,16 @@ public final class UtaiteFlow {
         /** 0伴奏 1録音 2仕上げ 3動画 4投稿 */
         public int step = 0;
         public String lyrics = "";
+        /**
+         * 同期歌詞の生LRC（LRCLIB取り込み時）。行テキストが
+         * lyrics と一致する間だけ字幕タイミングに使うので、
+         * 歌詞を編集すれば自動で推定に戻る。
+         */
+        public String lyricsSyncedLrc = "";
+        /** 歌詞の入手元: "" / "lrclib" / "paste" / "transcribe" */
+        public String lyricsSource = "";
+        public String lyricsTrackName = "";
+        public String lyricsArtistName = "";
         /** かんたんモード（既定）/ くわしくモード。 */
         public boolean simpleMode = true;
         public boolean pitchOn = true;
@@ -99,6 +109,10 @@ public final class UtaiteFlow {
             Settings s = new Settings();
             s.step = step;
             s.lyrics = lyrics;
+            s.lyricsSyncedLrc = lyricsSyncedLrc;
+            s.lyricsSource = lyricsSource;
+            s.lyricsTrackName = lyricsTrackName;
+            s.lyricsArtistName = lyricsArtistName;
             s.simpleMode = simpleMode;
             s.pitchOn = pitchOn;
             s.pitchStrength = pitchStrength;
@@ -227,6 +241,141 @@ public final class UtaiteFlow {
             cursor += len;
         }
         return out;
+    }
+
+    // ------------------------------------------------- synced lyrics (LRC)
+
+    /**
+     * LRC形式の同期歌詞を行タイミングへ変換する。
+     * [mm:ss.xx] / [mm:ss.xxx] / [mm:ss]、1行に複数タイムスタンプ、
+     * [offset:±ms]、行内ワードタグ &lt;mm:ss.xx&gt; の除去に対応。
+     * 空行（間奏マーカー）は前行の終了時刻としてだけ使い、
+     * 結果には含めない。終了は次行開始まで（最大8秒で打ち切り、
+     * 間奏で字幕が張り付かないようにする）。最終行は+4秒。
+     */
+    public static List<LyricLine> parseLrc(String lrc) {
+        List<LyricLine> entries = new ArrayList<>();
+        if (lrc == null || lrc.trim().isEmpty()) return entries;
+        double offsetSec = 0;
+        for (String raw : lrc.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            java.util.regex.Matcher offset = java.util.regex.Pattern
+                    .compile("^\\[offset:\\s*([+-]?\\d+)\\s*\\]$",
+                            java.util.regex.Pattern.CASE_INSENSITIVE)
+                    .matcher(line);
+            if (offset.matches()) {
+                try {
+                    offsetSec = Long.parseLong(offset.group(1)) / 1000.0;
+                } catch (NumberFormatException ignored) {
+                    offsetSec = 0;
+                }
+                continue;
+            }
+            List<Double> stamps = new ArrayList<>();
+            int pos = 0;
+            while (pos < line.length() && line.charAt(pos) == '[') {
+                int close = line.indexOf(']', pos);
+                if (close < 0) break;
+                Double stamp = parseLrcStamp(
+                        line.substring(pos + 1, close));
+                if (stamp == null) break;
+                stamps.add(stamp);
+                pos = close + 1;
+            }
+            if (stamps.isEmpty()) continue; // メタタグ・非同期行
+            String text = line.substring(pos)
+                    .replaceAll("<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>", "")
+                    .trim();
+            for (double stamp : stamps) {
+                entries.add(new LyricLine(text,
+                        Math.max(0, stamp - offsetSec), 0));
+            }
+        }
+        entries.sort((a, b) -> Double.compare(a.startSec, b.startSec));
+        List<LyricLine> out = new ArrayList<>();
+        for (int i = 0; i < entries.size(); i++) {
+            LyricLine e = entries.get(i);
+            double next = i + 1 < entries.size()
+                    ? entries.get(i + 1).startSec : e.startSec + 4.0;
+            e.endSec = Math.min(next, e.startSec + 8.0);
+            if (e.endSec <= e.startSec) e.endSec = e.startSec + 0.2;
+            if (!e.text.isEmpty()) out.add(e);
+        }
+        return out;
+    }
+
+    private static Double parseLrcStamp(String inside) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?$")
+                .matcher(inside.trim());
+        if (!m.matches()) return null;
+        try {
+            double sec = Long.parseLong(m.group(1)) * 60.0
+                    + Long.parseLong(m.group(2));
+            String frac = m.group(3);
+            if (frac != null) {
+                double scale = frac.length() == 1 ? 10.0
+                        : frac.length() == 2 ? 100.0 : 1000.0;
+                sec += Long.parseLong(frac) / scale;
+            }
+            return sec;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** 同期歌詞の行テキストだけを歌詞欄用に取り出す。 */
+    public static String lrcPlainText(String lrc) {
+        StringBuilder sb = new StringBuilder();
+        for (LyricLine line : parseLrc(lrc)) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line.text);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 字幕行の決定。同期歌詞（LRC）の行が現在の歌詞と一致すれば
+     * そのタイミングを優先し、合わなければ（編集済み等）従来の
+     * 自動推定へ戻す。offsetSec の全体ずらしはどちらにも効く。
+     */
+    public static List<LyricLine> subtitleLines(Settings settings,
+                                                List<PitchEdit.Blob> blobs,
+                                                short[] vocalPcm,
+                                                int sampleRate,
+                                                double vocalOffsetSec,
+                                                double durationSec) {
+        if (settings == null) return new ArrayList<>();
+        List<LyricLine> synced = parseLrc(settings.lyricsSyncedLrc);
+        List<String> texts = parseLyricTexts(settings.lyrics);
+        boolean matches = !synced.isEmpty()
+                && synced.size() == texts.size();
+        if (matches) {
+            for (int i = 0; i < texts.size(); i++) {
+                if (!synced.get(i).text.equals(texts.get(i))) {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if (matches) {
+            List<LyricLine> out = new ArrayList<>();
+            for (LyricLine line : synced) {
+                double start = line.startSec + settings.subtitleOffsetSec;
+                double end = line.endSec + settings.subtitleOffsetSec;
+                if (durationSec > 0) {
+                    start = Math.min(start, durationSec);
+                    end = Math.min(end, durationSec);
+                }
+                if (end <= start) end = start + 0.2;
+                out.add(new LyricLine(line.text, start, end));
+            }
+            return out;
+        }
+        return estimateTiming(settings.lyrics, blobs, vocalPcm,
+                sampleRate, vocalOffsetSec, durationSec,
+                settings.subtitleOffsetSec);
     }
 
     /** ブロブを無音ギャップ0.45秒未満でつないだ有声区間。 */

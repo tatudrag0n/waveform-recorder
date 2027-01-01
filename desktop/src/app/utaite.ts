@@ -14,28 +14,27 @@ import { laneClip, MAX_TRACKS, type AppProject, type Lane } from "./model";
 import {
   normalizeYoutubeSelection, youtubeCreditLines, type YoutubeSelection,
 } from "./youtube";
+import {
+  composeTheme, migrateLegacyThemeName,
+  type AccentId, type BaseId,
+} from "./themes";
 export type { YoutubeSelection } from "./youtube";
 
 /**
- * 画面は圧縮済み: 簡易モードは3画面（歌う→見た目→投稿、仕上げは自動）、
- * 詳細モードは4画面（歌う→仕上げ→動画→投稿）。伴奏と録音は1画面に統合。
- * 旧形式（数値ステップ1..5）の保存データは normalizeUtaite で移行する。
+ * 画面は1方向の4ステップ（歌う→仕上げ→見た目→投稿）。
+ * 伴奏・歌詞・録音は「歌う」1画面に統合し、細かい調整は各ステップ内の
+ * 展開に寄せる。旧形式（数値ステップ1..5・簡易/詳細モード）の保存
+ * データは normalizeUtaite で移行する（mode値は互換のため残すが未使用）。
  */
 export type UtaiteStep = "sing" | "finish" | "video" | "post";
 export type UtaiteMode = "simple" | "detail";
-export const UTAITE_SCREENS: Record<UtaiteMode, { step: UtaiteStep; label: string }[]> = {
-  simple: [
-    { step: "sing", label: "歌う" },
-    { step: "video", label: "見た目" },
-    { step: "post", label: "投稿" },
-  ],
-  detail: [
-    { step: "sing", label: "歌う" },
-    { step: "finish", label: "仕上げ" },
-    { step: "video", label: "動画" },
-    { step: "post", label: "投稿" },
-  ],
-};
+/** 1方向の4ステップ。簡易/詳細のモード切替はv0.4.0で廃止した。 */
+export const UTAITE_SCREENS: { step: UtaiteStep; label: string }[] = [
+  { step: "sing", label: "歌う" },
+  { step: "finish", label: "仕上げ" },
+  { step: "video", label: "見た目" },
+  { step: "post", label: "投稿" },
+];
 
 export type VideoStyleId =
   | "character" | "waveform" | "tracks" | "karaoke" | "lyrics" | "jacket";
@@ -54,17 +53,23 @@ export const ASPECT_DIMS: Record<VideoAspect, [number, number]> = {
   "16:9": [1280, 720],
 };
 
-/** 動画背景の単色テーマ（本体テーマ7色と連動する配色セット）。 */
-export interface VideoTheme { name: string; bg: string; panel: string; text: string; muted: string; accent: string }
-export const VIDEO_THEMES: VideoTheme[] = [
-  { name: "白×紫", bg: "#EDEDF0", panel: "#141417", text: "#1B1B1F", muted: "#6B6478", accent: "#6D28D9" },
-  { name: "黒×紫", bg: "#17171B", panel: "#0E0E11", text: "#F2F2F5", muted: "#A3A3AB", accent: "#A78BFA" },
-  { name: "青×白", bg: "#EAF1F8", panel: "#16222E", text: "#1D2A38", muted: "#5B7186", accent: "#2B5EA7" },
-  { name: "緑×白", bg: "#EAF4EE", panel: "#16241B", text: "#1E2E24", muted: "#5F7A68", accent: "#2E7D4F" },
-  { name: "橙×白", bg: "#FAF0E7", panel: "#2B1D14", text: "#33241A", muted: "#8A6F5C", accent: "#C05A1E" },
-  { name: "ピンク×白", bg: "#FAEEF3", panel: "#2B1B23", text: "#33202A", muted: "#8A6577", accent: "#B84572" },
-  { name: "モノクロ", bg: "#E4E4E7", panel: "#141416", text: "#141416", muted: "#5C5C63", accent: "#141416" },
-];
+/**
+ * 動画背景テーマ。本体テーマと同じベース×アクセントの2軸で、
+ * composeTheme の合成結果から作る（色は本体と一致する）。
+ * accent は背景上の文字用（accentDark、4.5:1以上）、panelAccent は
+ * 暗いパネル上の文字・枠用。
+ */
+export interface VideoTheme {
+  name: string; bg: string; panel: string; text: string; muted: string;
+  accent: string; panelAccent: string;
+}
+export function videoThemeFrom(base: BaseId, accent: AccentId): VideoTheme {
+  const t = composeTheme(base, accent);
+  return {
+    name: t.name, bg: t.chassis, panel: t.bezel, text: t.text, muted: t.muted,
+    accent: t.accentDark, panelAccent: t.panelAccent,
+  };
+}
 
 export type CharacterMask = "none" | "circle" | "rect";
 export type CharacterPosition = "center" | "left" | "right" | "bottom";
@@ -104,8 +109,19 @@ export interface UtaiteState {
   finishSummary: string;
   videoStyle: VideoStyleId;
   aspect: VideoAspect;
-  /** VIDEO_THEMES の name */
-  bgThemeName: string;
+  /** 動画背景のベース（本体テーマと同じ2軸） */
+  bgBase: BaseId;
+  /** 動画背景のアクセント */
+  bgAccent: AccentId;
+  /** 歌詞検索用のアーティスト名 */
+  artist: string;
+  /**
+   * 同期歌詞（LRCLIB）の行タイミング。あれば字幕タイミング推定より優先。
+   * text:"" は間奏で字幕を消すマーカー。歌詞を手で編集すると null に戻る。
+   */
+  lyricTimings: LyricTiming[] | null;
+  /** 歌詞の入手元（表示用）。手入力・貼り付けは null */
+  lyricsSource: "lrclib" | "transcribe" | null;
   bgImageDataUrl: string | null;
   character: CharacterState;
   /**
@@ -130,7 +146,8 @@ export function defaultUtaite(title = ""): UtaiteState {
     harmonyUpper: true, harmonyLower: false,
     finished: false, finishSummary: "",
     videoStyle: "character", aspect: "9:16",
-    bgThemeName: "黒×紫", bgImageDataUrl: null,
+    bgBase: "black", bgAccent: "purple", artist: "",
+    lyricTimings: null, lyricsSource: null, bgImageDataUrl: null,
     character: defaultCharacter(),
     youtube: null,
   };
@@ -138,7 +155,8 @@ export function defaultUtaite(title = ""): UtaiteState {
 
 /** 旧プロジェクト（utaite無し）や欠けた項目を既定値で補う。旧数値ステップも移行する。 */
 export function normalizeUtaite(
-  u: (Partial<UtaiteState> & { step?: UtaiteStep | number }) | undefined | null,
+  u: (Partial<UtaiteState> & { step?: UtaiteStep | number; bgThemeName?: string })
+    | undefined | null,
   fallbackTitle = "",
 ): UtaiteState {
   const d = defaultUtaite(fallbackTitle);
@@ -148,10 +166,16 @@ export function normalizeUtaite(
     ? (legacy[u.step] ?? "sing")
     : (u.step ?? d.step);
   const mode: UtaiteMode = u.mode === "detail" ? "detail" : "simple";
+  const legacyBg = migrateLegacyThemeName(u.bgThemeName);
+  const { bgThemeName: _legacyBgThemeName, ...rest } = u;
   return {
-    ...d, ...u, step, mode,
-    // 簡易モードに仕上げ画面は無い（自動仕上げ）。作業内容は失われない。
-    ...(mode === "simple" && step === "finish" ? { step: "video" as UtaiteStep } : {}),
+    ...d, ...rest, step, mode,
+    bgBase: isBaseId(u.bgBase) ? u.bgBase : legacyBg?.base ?? d.bgBase,
+    bgAccent: isAccentId(u.bgAccent) ? u.bgAccent : legacyBg?.accent ?? d.bgAccent,
+    artist: typeof u.artist === "string" ? u.artist : "",
+    lyricTimings: normalizeLyricTimings(u.lyricTimings),
+    lyricsSource: u.lyricsSource === "lrclib" || u.lyricsSource === "transcribe"
+      ? u.lyricsSource : null,
     pitchCorrection: Math.max(0, Math.min(1, u.pitchCorrection ?? d.pitchCorrection)),
     character: { ...defaultCharacter(), ...(u.character ?? {}) },
     youtube: normalizeYoutubeSelection(u.youtube),
@@ -159,7 +183,29 @@ export function normalizeUtaite(
 }
 
 export function videoThemeOf(state: UtaiteState): VideoTheme {
-  return VIDEO_THEMES.find((t) => t.name === state.bgThemeName) ?? VIDEO_THEMES[1];
+  return videoThemeFrom(state.bgBase, state.bgAccent);
+}
+
+const BASE_IDS: BaseId[] = ["white", "black", "silver", "gold"];
+const ACCENT_IDS: AccentId[] = [
+  "purple", "red", "blue", "green", "orange", "pink", "amber", "mono",
+];
+const isBaseId = (v: unknown): v is BaseId => BASE_IDS.includes(v as BaseId);
+const isAccentId = (v: unknown): v is AccentId => ACCENT_IDS.includes(v as AccentId);
+
+/** 同期歌詞の1行分。start は曲頭からの秒。 */
+export interface LyricTiming { text: string; start: number }
+
+function normalizeLyricTimings(v: unknown): LyricTiming[] | null {
+  if (!Array.isArray(v)) return null;
+  const out = v
+    .filter((t): t is LyricTiming => !!t && typeof t === "object"
+      && typeof (t as LyricTiming).text === "string"
+      && typeof (t as LyricTiming).start === "number"
+      && Number.isFinite((t as LyricTiming).start))
+    .map((t) => ({ text: t.text, start: Math.max(0, t.start) }))
+    .sort((a, b) => a.start - b.start);
+  return out.some((t) => t.text.trim()) ? out : null;
 }
 
 /* ---------------- 仕上げパイプライン ---------------- */
@@ -349,6 +395,30 @@ export function estimateLyricCues(
     }
   }
   return cues;
+}
+
+/**
+ * 字幕キューを作る。同期歌詞のタイミングがあればそれを優先し、
+ * 無ければ歌唱区間からの推定に落とす。どちらも全体ずらし
+ * （lyricOffsetSec）が効く。
+ */
+export function lyricCues(
+  state: Pick<UtaiteState, "lyrics" | "lyricTimings" | "lyricOffsetSec">,
+  spans: { start: number; end: number }[],
+  durationSec: number,
+): LyricCue[] {
+  const timings = state.lyricTimings;
+  if (!timings?.length || durationSec <= 0) {
+    return estimateLyricCues(parseLyrics(state.lyrics), spans, durationSec, state.lyricOffsetSec);
+  }
+  const offset = state.lyricOffsetSec;
+  return timings.map((t, i) => {
+    const start = Math.max(0, t.start + offset);
+    const next = timings[i + 1];
+    // 次の行まで表示。最終行は4秒（曲末で打ち切り）。
+    const end = next ? Math.max(start + 0.1, next.start + offset) : start + 4;
+    return { text: t.text, start, end: Math.min(end, durationSec + 0.5) };
+  }).filter((c) => c.start < durationSec + 0.5);
 }
 
 /** 時刻 t の字幕（現在行と行内進捗 0..1）。カラオケ色変わり用。 */

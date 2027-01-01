@@ -49,6 +49,10 @@ public final class ProjectStore {
         public int trimStartPermille = 0;
         public int trimEndPermille = 1000;
         public int themeIndex = 0;
+        /** Two-axis theme (v2.15.0). themeIndex is kept in sync as
+         *  the closest legacy colorway for older builds. */
+        public int baseIndex = 0;
+        public int accentIndex = 0;
         public int aspectId = 100;
         public String audioFormatId = "wav";
         public String videoFormatId = "mp4";
@@ -71,6 +75,11 @@ public final class ProjectStore {
         // 歌ってみたフロー (v2.13.0): step/lyrics/style/character.
         public int flowStep = 0;
         public String flowLyrics = "";
+        /** Synced-lyrics LRC as imported (v2.15.0), "" when none. */
+        public String flowLyricsSyncedLrc = "";
+        public String flowLyricsSource = "";
+        public String flowLyricsTrack = "";
+        public String flowLyricsArtist = "";
         public boolean flowPitchOn = true;
         public boolean flowHarmonyOn = true;
         public boolean flowFinished = false;
@@ -202,6 +211,8 @@ public final class ProjectStore {
         field(sb, "trimStartPermille", d.trimStartPermille, false);
         field(sb, "trimEndPermille", d.trimEndPermille, false);
         field(sb, "themeIndex", d.themeIndex, false);
+        field(sb, "baseIndex", d.baseIndex, false);
+        field(sb, "accentIndex", d.accentIndex, false);
         field(sb, "aspectId", d.aspectId, false);
         field(sb, "audioFormatId", d.audioFormatId, false);
         field(sb, "videoFormatId", d.videoFormatId, false);
@@ -222,6 +233,10 @@ public final class ProjectStore {
         field(sb, "videoStyle", d.videoStyle, false);
         field(sb, "flowStep", d.flowStep, false);
         field(sb, "flowLyrics", d.flowLyrics, false);
+        field(sb, "flowLyricsSyncedLrc", d.flowLyricsSyncedLrc, false);
+        field(sb, "flowLyricsSource", d.flowLyricsSource, false);
+        field(sb, "flowLyricsTrack", d.flowLyricsTrack, false);
+        field(sb, "flowLyricsArtist", d.flowLyricsArtist, false);
         field(sb, "flowPitchOn", d.flowPitchOn, false);
         field(sb, "flowHarmonyOn", d.flowHarmonyOn, false);
         field(sb, "flowFinished", d.flowFinished, false);
@@ -367,6 +382,18 @@ public final class ProjectStore {
             d.trimEndPermille = tmp;
         }
         d.themeIndex = clampInt((int) lng(m, "themeIndex", 0), 0, 64);
+        if (m.containsKey("baseIndex") || m.containsKey("accentIndex")) {
+            d.baseIndex = Themes.clampBase(
+                    (int) lng(m, "baseIndex", 0));
+            d.accentIndex = Themes.clampAccent(
+                    (int) lng(m, "accentIndex", 0));
+            d.themeIndex = Themes.legacyIndexFor(
+                    d.baseIndex, d.accentIndex);
+        } else {
+            // Pre-v2.15.0 project: migrate the fixed colorway.
+            d.baseIndex = Themes.legacyBase(d.themeIndex);
+            d.accentIndex = Themes.legacyAccent(d.themeIndex);
+        }
         d.aspectId = (int) lng(m, "aspectId", 100);
         d.audioFormatId = str(m, "audioFormatId", "wav");
         d.videoFormatId = str(m, "videoFormatId", "mp4");
@@ -387,6 +414,11 @@ public final class ProjectStore {
         d.videoStyle = str(m, "videoStyle", "waveform");
         d.flowStep = clampInt((int) lng(m, "flowStep", 0), 0, 4);
         d.flowLyrics = str(m, "flowLyrics", "");
+        d.flowLyricsSyncedLrc = capText(
+                str(m, "flowLyricsSyncedLrc", ""), 500_000);
+        d.flowLyricsSource = capText(str(m, "flowLyricsSource", ""), 32);
+        d.flowLyricsTrack = capText(str(m, "flowLyricsTrack", ""), 300);
+        d.flowLyricsArtist = capText(str(m, "flowLyricsArtist", ""), 300);
         d.flowPitchOn = bool(m, "flowPitchOn", true);
         d.flowHarmonyOn = bool(m, "flowHarmonyOn", true);
         d.flowFinished = bool(m, "flowFinished", false);

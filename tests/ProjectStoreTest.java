@@ -30,6 +30,8 @@ public class ProjectStoreTest {
         d.trimStartPermille = 120;
         d.trimEndPermille = 880;
         d.themeIndex = 3;
+        d.baseIndex = 0;
+        d.accentIndex = 3;
         d.aspectId = 101;
         d.audioFormatId = "m4a";
         d.videoFormatId = "webm";
@@ -75,7 +77,8 @@ public class ProjectStoreTest {
         check("roundtrip timestamps", r.createdAtMs == d.createdAtMs
                 && r.updatedAtMs == d.updatedAtMs);
         check("roundtrip trim", r.trimStartPermille == 120 && r.trimEndPermille == 880);
-        check("roundtrip theme/aspect", r.themeIndex == 3 && r.aspectId == 101);
+        check("roundtrip theme/aspect", r.themeIndex == 3 && r.baseIndex == 0
+                && r.accentIndex == 3 && r.aspectId == 101);
         check("roundtrip formats", r.audioFormatId.equals("m4a")
                 && r.videoFormatId.equals("webm"));
         check("roundtrip flags", !r.countIn && r.bgEffect && r.loop && !r.normalize);

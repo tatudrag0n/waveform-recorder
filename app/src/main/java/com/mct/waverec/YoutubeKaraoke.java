@@ -199,6 +199,32 @@ public final class YoutubeKaraoke {
                 + percentEncode(q);
     }
 
+    /**
+     * アプリ内検索（WebView）用のモバイル版検索ページURL。
+     * 表示と、ユーザーがタップした動画IDの受け取りだけに使う。
+     * ページ内容のスクレイピングはしない。
+     */
+    public static String mobileSearchPageUrl(String input,
+                                             boolean karaokeFirst) {
+        String q = buildSearchQuery(input, karaokeFirst);
+        if (q.isEmpty()) return "https://m.youtube.com/";
+        return "https://m.youtube.com/results?search_query="
+                + percentEncode(q);
+    }
+
+    /**
+     * 遷移先URLが動画ページ（watch/shorts/live/embed）なら動画ID、
+     * そうでなければnull。アプリ内検索の遷移検出に使う。
+     */
+    public static String videoIdFromPageUrl(String url) {
+        if (url == null) return null;
+        String lower = url.trim().toLowerCase(Locale.US);
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+            return null;
+        }
+        return parseVideoId(url.trim());
+    }
+
     static String percentEncode(String s) {
         try {
             byte[] bytes = s.getBytes("UTF-8");

@@ -25,8 +25,8 @@ import { renderMix, ensureAnalysis } from "./engine";
 import { computeMinMaxPeaks } from "../dsp/pitchAnalysis";
 import { laneClip, projectDuration, type AppProject } from "./model";
 import {
-  ASPECT_DIMS, cueAt, estimateLyricCues, findVocalLane, mouthStateForLevel,
-  normalizeUtaite, parseLyrics, videoThemeOf, voicedSpans,
+  ASPECT_DIMS, cueAt, findVocalLane, lyricCues, mouthStateForLevel,
+  normalizeUtaite, videoThemeOf, voicedSpans,
   type UtaiteState, type VideoAspect, type VideoStyleId, type LyricCue,
 } from "./utaite";
 import {
@@ -72,7 +72,8 @@ export function prepareVideoScene(project: AppProject, stateIn?: UtaiteState): V
       spans = voicedSpans(vocalClip.blobs, vocalClip.startTime);
     } catch { spans = []; }
   }
-  const cues = estimateLyricCues(parseLyrics(state.lyrics), spans, duration, state.lyricOffsetSec);
+  // 同期歌詞のタイミングがあれば優先、無ければ歌唱区間から推定。
+  const cues = lyricCues(state, spans, duration);
 
   // Level envelope from the vocal clip (fallback: loudest lane).
   const levelSource = vocalClip ?? project.tracks.map((t) => laneClip(t)).find(Boolean) ?? null;
@@ -602,12 +603,12 @@ export function drawVideoFrame(
         g.fillRect(0, 0, w, h);
       }
       const spot = g.createRadialGradient(w / 2, h * 0.30, unit * 0.05, w / 2, h * 0.30, unit * 0.85);
-      spot.addColorStop(0, theme.accent + "3D");
-      spot.addColorStop(1, theme.accent + "00");
+      spot.addColorStop(0, theme.panelAccent + "3D");
+      spot.addColorStop(1, theme.panelAccent + "00");
       g.fillStyle = spot;
       g.fillRect(0, 0, w, h);
       const inset = unit * 0.028;
-      g.strokeStyle = theme.accent;
+      g.strokeStyle = theme.panelAccent;
       g.lineWidth = Math.max(4, unit * 0.011);
       roundRect(g, inset, inset, w - inset * 2, h - inset * 2, unit * 0.02);
       g.stroke();
@@ -805,13 +806,13 @@ function drawJacketArt(f: FrameCtx, ax: number, ay: number, art: number) {
     wrapText(g, scene.title, art * 0.84).forEach((line, i) => {
       g.fillText(line, ax + art / 2, ay + art * 0.44 + i * size * 1.25);
     });
-    g.fillStyle = theme.accent;
+    g.fillStyle = theme.panelAccent;
     g.font = `700 ${Math.round(art * 0.055)}px ${FONT}`;
     g.fillText("歌ってみた", ax + art / 2, ay + art * 0.74);
     g.textAlign = "left";
   }
   g.restore();
-  g.strokeStyle = theme.accent;
+  g.strokeStyle = theme.panelAccent;
   g.lineWidth = Math.max(4, art * 0.01);
   roundRect(g, ax, ay, art, art, art * 0.035);
   g.stroke();
@@ -849,13 +850,13 @@ export async function renderThumbnail(
   g.fillStyle = "rgba(12,12,16,0.80)";
   roundRect(g, bandX, bandY, bandW, bandH, 14);
   g.fill();
-  g.fillStyle = videoThemeOf(state).accent;
+  g.fillStyle = videoThemeOf(state).panelAccent;
   g.fillRect(bandX, bandY, 8, bandH);
   lines.forEach((line, i) => {
     drawOutlinedLine(g, line, bandCx, bandY + size * 0.30 + (i + 0.85) * size * 1.22, size, "#FFFFFF");
   });
   g.font = `800 ${creditSize}px ${FONT}`;
-  g.fillStyle = videoThemeOf(state).accent;
+  g.fillStyle = videoThemeOf(state).panelAccent;
   g.textAlign = "center";
   g.fillText("歌ってみた", bandCx, bandY + bandH - creditSize * 0.55);
   g.textAlign = "left";

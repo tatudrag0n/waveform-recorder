@@ -101,6 +101,23 @@ public class YoutubeKaraokeTest {
                 && page.contains("%E3%82%AB")); // カラオケの「カ」
         eq("search page empty", YoutubeKaraoke.searchPageUrl("  ", true),
                 "https://www.youtube.com/");
+        String mobile = YoutubeKaraoke.mobileSearchPageUrl("夜に駆ける", true);
+        check("mobile search page endpoint", mobile.startsWith(
+                "https://m.youtube.com/results?search_query="));
+        eq("video id from watch", YoutubeKaraoke.videoIdFromPageUrl(
+                "https://m.youtube.com/watch?v=" + ID + "&t=10"), ID);
+        eq("video id from shorts", YoutubeKaraoke.videoIdFromPageUrl(
+                "https://www.youtube.com/shorts/" + ID), ID);
+        eq("video id from live", YoutubeKaraoke.videoIdFromPageUrl(
+                "https://www.youtube.com/live/" + ID), ID);
+        check("search page is not a video",
+                YoutubeKaraoke.videoIdFromPageUrl(mobile) == null);
+        check("channel page is not a video",
+                YoutubeKaraoke.videoIdFromPageUrl(
+                        "https://m.youtube.com/@somechannel") == null);
+        check("non-http rejected",
+                YoutubeKaraoke.videoIdFromPageUrl(
+                        "intent://www.youtube.com/watch?v=" + ID) == null);
 
         // ---- 検索応答解析（モック）
         String okJson = "{\"ok\":true,\"cached\":true,"

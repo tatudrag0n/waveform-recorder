@@ -177,7 +177,7 @@ describe("簡易/詳細モードと画面圧縮", () => {
       normalizeUtaite({ step } as never).step;
     expect(legacy(1)).toBe("sing");
     expect(legacy(2)).toBe("sing");
-    expect(legacy(3)).toBe("video"); // 簡易に仕上げ画面は無い
+    expect(legacy(3)).toBe("finish");
     expect(legacy(4)).toBe("video");
     expect(legacy(5)).toBe("post");
     expect(normalizeUtaite({ step: 3, mode: "detail" } as never).step).toBe("finish");
