@@ -257,6 +257,7 @@ test("configFromEnv defaults and overrides", () => {
     timeoutMs: 180_000,
     rateLimitPerMinute: 120,
     ipRateLimitPerMinute: 1200,
+    ytSearchRateLimitPerMinute: 20,
     maxConcurrentPerConnection: 16,
     maxBodyBytes: 16 * 1024 * 1024,
   });
@@ -270,6 +271,7 @@ test("configFromEnv defaults and overrides", () => {
       timeoutMs: 800,
       rateLimitPerMinute: 3,
       ipRateLimitPerMinute: 1200,
+      ytSearchRateLimitPerMinute: 20,
       maxConcurrentPerConnection: 16,
       maxBodyBytes: 10,
     },

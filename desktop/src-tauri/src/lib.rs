@@ -1,7 +1,8 @@
 // utAIte WR-25 desktop shell.
 //
 // Intentionally minimal: no custom Rust commands. The frontend talks to the
-// OS only through the official dialog, fs and websocket plugins, gated by the
+// OS only through the official dialog, fs, websocket and opener plugins,
+// gated by the
 // capability file in `capabilities/default.json` (file access is limited to
 // paths the user picked in a native dialog; the websocket plugin exists
 // because the MCP relay needs an Authorization header the browser WebSocket
@@ -15,6 +16,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_websocket::init())
+        .plugin(tauri_plugin_opener::init())
         // Microphone: recording is this app's core feature and only starts
         // from an explicit user action in the UI, so grant the webview's
         // microphone request (getUserMedia) instead of relying on the

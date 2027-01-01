@@ -1,6 +1,6 @@
 [package]
 name = "utaite-wr25"
-version = "0.2.3"
+version = "0.3.0"
 description = "utAIte WR-25 desktop (Windows) - singing recorder/editor/mixer"
 authors = ["MCT"]
 edition = "2021"
@@ -23,5 +23,7 @@ tauri-plugin-fs = "2"
 # MCP relay client: the browser WebSocket API cannot send the Authorization
 # header the relay requires, so the frontend uses this plugin's Rust client.
 tauri-plugin-websocket = "2"
+# Opens the YouTube search page in the default browser (URL paste flow).
+tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

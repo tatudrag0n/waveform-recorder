@@ -11,6 +11,10 @@ import { buildAutoMixProject } from "../audio/autoMix";
 import { ensureAnalysis } from "./engine";
 import { generateHarmonyLanes } from "./harmonyGen";
 import { laneClip, MAX_TRACKS, type AppProject, type Lane } from "./model";
+import {
+  normalizeYoutubeSelection, youtubeCreditLines, type YoutubeSelection,
+} from "./youtube";
+export type { YoutubeSelection } from "./youtube";
 
 /**
  * 画面は圧縮済み: 簡易モードは3画面（歌う→見た目→投稿、仕上げは自動）、
@@ -104,6 +108,11 @@ export interface UtaiteState {
   bgThemeName: string;
   bgImageDataUrl: string | null;
   character: CharacterState;
+  /**
+   * YouTubeカラオケ動画（公式埋め込み再生のみ。音源は保存しない）。
+   * 録音されるのは歌声だけで、伴奏は書き出しに含まれない。null = 未使用。
+   */
+  youtube: YoutubeSelection | null;
 }
 
 export function defaultCharacter(): CharacterState {
@@ -123,6 +132,7 @@ export function defaultUtaite(title = ""): UtaiteState {
     videoStyle: "character", aspect: "9:16",
     bgThemeName: "黒×紫", bgImageDataUrl: null,
     character: defaultCharacter(),
+    youtube: null,
   };
 }
 
@@ -144,6 +154,7 @@ export function normalizeUtaite(
     ...(mode === "simple" && step === "finish" ? { step: "video" as UtaiteStep } : {}),
     pitchCorrection: Math.max(0, Math.min(1, u.pitchCorrection ?? d.pitchCorrection)),
     character: { ...defaultCharacter(), ...(u.character ?? {}) },
+    youtube: normalizeYoutubeSelection(u.youtube),
   };
 }
 
@@ -356,14 +367,19 @@ export function cueAt(cues: LyricCue[], t: number): { index: number; progress: n
 
 export const POST_HASHTAGS = ["#歌ってみた", "#歌ってみた動画", "#utAIte"];
 
-export function buildPostText(title: string, extraTags: string[] = []): string {
+export function buildPostText(
+  title: string, extraTags: string[] = [], youtube: YoutubeSelection | null = null,
+): string {
   const name = title.trim() || "無題";
   const tags = [...POST_HASHTAGS, ...extraTags.map((t) => (t.startsWith("#") ? t : `#${t}`))];
   return [
     `「${name}」歌ってみた`,
     "",
-    "伴奏に合わせて歌って、utAIte WR-25で仕上げました。",
+    youtube
+      ? "YouTubeのカラオケ動画に合わせて歌って、utAIte WR-25で仕上げました。"
+      : "伴奏に合わせて歌って、utAIte WR-25で仕上げました。",
     "聴いてもらえたらうれしいです。",
+    ...(youtube ? ["", ...youtubeCreditLines(youtube)] : []),
     "",
     tags.join(" "),
   ].join("\n");

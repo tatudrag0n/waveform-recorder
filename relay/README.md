@@ -54,6 +54,8 @@ MCPクライアント ──HTTPS POST /mcp/<接続ID>──▶ Worker ──▶
 | POST | `/mcp/<接続ID>/<トークン>` | URL内トークン | ヘッダー認証できないクライアント向け |
 | OPTIONS | `/mcp/...` | なし | CORSプリフライト |
 | GET等 | `/mcp/...` | — | 405 |
+| GET | `/yt/search?q=<検索語>&pageToken=<任意>` | なし | YouTube検索中継（下記） |
+| OPTIONS | `/yt/search` | なし | CORSプリフライト（GET/OPTIONS許可） |
 
 ### エラー応答
 
@@ -74,6 +76,117 @@ MCPクライアント ──HTTPS POST /mcp/<接続ID>──▶ Worker ──▶
 
 注意: 無料枠そのものが枯渇した場合はWorker自体が実行されず、Cloudflareの
 エラー（例: Error 1027）が返る。この場合だけはリレー側でJSON-RPC形式に整形できない。
+
+## YouTube検索中継（GET /yt/search）
+
+アプリにYouTube Data APIキーを埋め込めないため、曲検索はリレーが中継する。
+キーはWorkerシークレット `YOUTUBE_API_KEY` にだけ置き、コード・
+`wrangler.toml`・ログには書かない。未設定の間は503を返し、MCPリレーには
+影響しない。認証なしで使える代わりに、IP単位のレート制限と結果キャッシュで
+共有クォータを守る。
+
+```
+GET /yt/search?q=<URLエンコードした検索語>&pageToken=<任意>
+```
+
+成功時（200）:
+
+```json
+{"ok":true,"cached":false,"nextPageToken":"<次ページ用トークンまたはnull>",
+ "items":[{"videoId":"...","title":"...","channelTitle":"...",
+            "thumbnailUrl":"...","durationSec":225}]}
+```
+
+- 1ページ最大12件。`durationSec` は秒数で、不明な場合は `null`。
+  サムネイルはmedium優先（無ければhigh、defaultの順）。
+- 埋め込み再生できない動画は結果から除外する（`search.list` の
+  `videoEmbeddable=true` に加え、`videos.list` の `status.embeddable` でも確認）。
+- 検索条件は固定: `type=video`、`relevanceLanguage=ja`、`regionCode=JP`、
+  `safeSearch=moderate`。
+- CORSはGET/OPTIONSを許可する（desktop版WebViewから呼ぶため）。
+- 検索語は正規化（NFKC・前後と連続空白の除去・小文字化）してから
+  Googleへ送り、キャッシュキーにも使う。検索語をログに残さず、
+  永続保存もしない（[PRIVACY.md](PRIVACY.md)）。
+
+エラー応答（すべて `{"ok":false,"error":...,"message":...}` 形式）:
+
+| 状況 | ステータス | error | message |
+|---|---|---|---|
+| 検索語が空・200文字超 | 400 | `bad_query` | 曲名を入れてください |
+| `YOUTUBE_API_KEY` 未設定 | 503 | `search_not_configured` | 検索はまだ使えません。動画URLを貼ってください |
+| Googleの1日クォータ超過 | 429 | `quota_exceeded` | 今日の検索枠を使い切りました。動画URLを貼ってください |
+| IP単位レート制限（20回/分） | 429 | `rate_limited` | 少し待ってから検索してください |
+| その他の上流障害 | 502 | `upstream` | 検索に失敗しました。動画URLを貼る方法も使えます |
+
+`/yt/search` 以外の未知パスは従来どおり一律404 `{"error":"not_found"}`。
+
+### キャッシュとレート制限
+
+- **結果キャッシュ**: Cache API（`caches.default`）に、正規化した検索語＋
+  `pageToken` をキーとして成功結果だけを6時間保持する。ヒット時は
+  `cached:true` で返し、Googleのクォータを消費しない。キャッシュは
+  Cloudflareのコロ単位なので、地域が違えば別々に温まる。エラーは
+  キャッシュしない。
+- **レート制限**: 既存の `IpRateLimiter` Durable Objectを流用し、検索専用
+  バケットで20回/分/IP（MCP側の1200回/分/IPとは別カウンタで、互いに
+  影響しない）。キャッシュヒットも含めて数える。超過は429
+  `rate_limited` ＋ `Retry-After`。上限は環境変数
+  `RELAY_YT_SEARCH_RATE_LIMIT_PER_MINUTE` で変更できる（既定20、
+  `wrangler.toml` には書いていない）。
+
+### 無料枠の試算（YouTube Data API v3クォータ）
+
+YouTube Data API v3は課金ではなく**ユニット制クォータ**で、既定は
+1プロジェクトあたり10,000ユニット/日（太平洋時間0時にリセット）。
+
+| 呼び出し | ユニット |
+|---|---|
+| `search.list` | 100 |
+| `videos.list` | 1 |
+| **検索1回（キャッシュミス）** | **101** |
+
+- 10,000 ÷ 101 ≒ **約99回/日**が、全ユーザーを合わせたキャッシュミスの
+  検索上限。結果0件の検索は `videos.list` を呼ばないので100ユニット。
+- 同じ検索語（正規化後）の繰り返しは6時間キャッシュで吸収されるため、
+  人気曲の検索が集中する使い方では実質の検索回数はこれより増える。
+  逆に全員が別々の曲を検索する使い方では約99回/日がそのまま上限になる。
+- クォータを使い切ると、その日は全ユーザーに429 `quota_exceeded` が返り、
+  アプリは動画URL貼り付けへ誘導する。**超過しても課金はされず、
+  エラーになるだけ**。課金アカウントの登録も不要。
+- 枠を増やすにはGoogleへのクォータ増枠申請（用途説明と審査）が必要で、
+  自動では増えない。申請が通らない前提で、キャッシュとレート制限を
+  設計している。
+- Cloudflare側の消費は検索1回でWorkerリクエスト1＋IP制限DOリクエスト1。
+  MCPリクエストより軽い（接続DOとスマホ応答待ちが無い）。
+
+### APIキー取得と有効化の手順
+
+1. [Google Cloud Console](https://console.cloud.google.com/) で
+   プロジェクトを作成する（課金アカウントの登録は不要）。
+2. 「APIとサービス」→「ライブラリ」で **YouTube Data API v3** を有効化する。
+3. 「APIとサービス」→「認証情報」→「認証情報を作成」→「APIキー」で
+   キーを作成する。
+4. 作成したキーに制限をかける: API制限で **YouTube Data API v3のみ** を
+   許可する。アプリケーション制限は、リレーの送信元IPが固定できないため
+   「なし」のままでよい（キーはシークレットとして秘匿し、API制限で
+   被害範囲を絞る）。
+5. キーをWorkerシークレットへ登録する（値はコマンド実行時に入力し、
+   リポジトリやチャットに残さない）:
+
+   ```sh
+   cd relay
+   npx wrangler secret put YOUTUBE_API_KEY
+   ```
+
+6. デプロイする（`npx wrangler deploy`。実施は明示承認後）。
+   シークレット登録だけなら再デプロイなしで反映されるが、検索エンド
+   ポイント自体を含むコードのデプロイが先に必要。
+7. 動作確認: `GET https://utaite.mct-official.com/yt/search?q=テスト`
+   が200と `items` を返すこと。2回目は `cached:true` になること。
+
+キーを漏らした場合はGoogle Cloud Consoleでキーを削除・再作成し、
+`wrangler secret put` で差し替える。キーはリレーからGoogleへの
+リクエストにだけ使い、クライアントへは返さない。
 
 ## 認証とセキュリティ設計
 
@@ -104,6 +217,7 @@ MCPクライアント ──HTTPS POST /mcp/<接続ID>──▶ Worker ──▶
 |---|---|---|
 | 接続ID単位レート | 120リクエスト/分 | 接続DOのメモリ（スライディングウィンドウ） |
 | IP単位レート | 1200リクエスト/分 | Worker → IPシャードDO（16分割） |
+| YouTube検索のIP単位レート | 20リクエスト/分 | 同じIPシャードDOの検索専用バケット |
 | 同時処理 | 1接続IDにつき16件 | 接続DO（超過は429） |
 | スマホ接続 | 1接続IDにつき1台 | 接続DO（後勝ち4001） |
 | リクエスト本文 | 16 MiB | Worker/DO（超過は413） |
@@ -280,7 +394,9 @@ ChatGPTはカスタムヘッダーを付けられないため、トークン入�
 - **上限値の調整**: `wrangler.toml` の `[vars]` で変更できる
   （`RELAY_TIMEOUT_MS`、`RELAY_RATE_LIMIT_PER_MINUTE`、
   `RELAY_IP_RATE_LIMIT_PER_MINUTE`、`RELAY_MAX_CONCURRENT_PER_CONNECTION`、
-  `RELAY_MAX_BODY_BYTES`）。変更は再デプロイで反映される。
+  `RELAY_MAX_BODY_BYTES`）。YouTube検索のIP単位上限は
+  `RELAY_YT_SEARCH_RATE_LIMIT_PER_MINUTE`（既定20、`[vars]` へ追加すれば
+  変更できる）。変更は再デプロイで反映される。
 - **登録済みIDの掃除**: 使われなくなった接続IDのハッシュは残り続けるが、
   1件あたり極小なので無料枠上は問題にならない。個人情報は含まれない。
 
@@ -297,9 +413,15 @@ node test/e2e-local.mjs   # スマホ役WebSocket + MCPクライアントで往�
 
 - `src/index.js`: Worker + Durable Objectクラスのexportのみ
   （Workersランタイムは他の名前付きexportを拒否するため）。
-- `src/core.js`: 全ロジック。認証ハッシュ照合、パス解析、レート制限、
-  pending解決、オフライン応答などをNodeでテスト可能な形に分離している。
+- `src/core.js`: MCPリレーの全ロジック。認証ハッシュ照合、パス解析、
+  レート制限、pending解決、オフライン応答などをNodeでテスト可能な形に
+  分離している。`/yt/search` の配線と検索専用レート制限もここ。
+- `src/youtube.js`: YouTube検索中継。クエリ正規化、結果キャッシュ、
+  `search.list` → `videos.list` の呼び出し、契約どおりのエラー整形。
+  fetchとキャッシュは差し替え可能で、テストでは上流をモックする
+  （実APIキーでの確認は別途、キー登録後に行う）。
 - `test/relay.test.js`: 単体テスト（モックDO環境）。
+- `test/youtube.test.js`: 検索エンドポイントの単体テスト（モックfetch）。
 - `test/e2e-local.mjs`: `wrangler dev` に対する実測スクリプト。
   Node標準WebSocketはAuthorizationヘッダーを付けられないため、
   最小限のRFC 6455クライアントを内蔵している。

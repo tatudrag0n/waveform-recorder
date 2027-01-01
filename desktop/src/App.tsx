@@ -15,7 +15,9 @@ import { renderThumbnail, renderVideo } from "./app/video";
 import {
   findVocalLane, normalizeUtaite, runFinish, safeFileBase, type UtaiteState, type UtaiteStep,
 } from "./app/utaite";
+import { clampOffsetMs, parseVideoId, shiftClipTiming } from "./app/youtube";
 import { UtaitePanel } from "./components/UtaitePanel";
+import type { YoutubePlayerController } from "./components/YouTubePanel";
 import { LcdWave } from "./components/LcdWave";
 import { LaneRow } from "./components/LaneRow";
 import { ExportPanel, ProjectPanel, SettingsPanel, TrackPanel } from "./components/panels";
@@ -77,6 +79,8 @@ export default function App() {
   const relayRef = useRef<RelayClient | null>(null);
   const playingRef = useRef(false); playingRef.current = playing;
   const recordingRef = useRef(false); recordingRef.current = recording;
+  /** YouTubeプレーヤー（歌う画面表示中だけ登録される）。録音と同期させる。 */
+  const youtubeCtlRef = useRef<YoutubePlayerController | null>(null);
 
   const duration = projectDuration(project);
   const selectedLane = project.tracks.find((t) => t.id === selectedId) ?? project.tracks[0] ?? null;
@@ -158,6 +162,15 @@ export default function App() {
               videoStyle: (hash.get("style") as UtaiteState["videoStyle"]) || base.videoStyle,
               aspect: (hash.get("aspect") as UtaiteState["aspect"]) || base.aspect,
               character: { ...base.character, imageDataUrl: base.character.imageDataUrl ?? (hash.has("demo") ? demoCharacterDataUrl() : null) },
+              // スクリーンショット確認用: #yt=<動画ID>&yttitle=...&ytchannel=...
+              youtube: parseVideoId(hash.get("yt") ?? "")
+                ? {
+                    videoId: parseVideoId(hash.get("yt") ?? "")!,
+                    title: hash.get("yttitle") ?? "",
+                    channel: hash.get("ytchannel") ?? "",
+                    offsetMs: 0,
+                  }
+                : base.youtube,
             },
           };
           projectRef.current = next;
@@ -234,6 +247,7 @@ export default function App() {
     recRef.current = null;
     setRecording(false);
     stopPlayback();
+    youtubeCtlRef.current?.pause();
     const { channels, sampleRate } = await rec.session.stop();
     const p = projectRef.current;
     const lane = p.tracks.find((t) => t.id === rec.laneId);
@@ -271,7 +285,13 @@ export default function App() {
       notify(`ループ録音 ${passes}周分をテイクに保存しました`);
     } else {
       takes.push({ id: uid("take"), name: `テイク${takeNo}`, channels, sampleRate, createdAt: Date.now() });
-      const clip = clipFromChannels(lane.name, channels, sampleRate, rec.startSec);
+      let clip = clipFromChannels(lane.name, channels, sampleRate, rec.startSec);
+      // YouTube録音: 設定済みのずれ補正を新しい歌唱クリップへ反映する。
+      const yt = normalizeUtaite(p.utaite).youtube;
+      if (yt && yt.offsetMs !== 0) {
+        const t = shiftClipTiming(clip, yt.offsetMs);
+        clip = { ...clip, startTime: t.startTime, offset: t.offset, duration: t.duration };
+      }
       nextLane = { ...lane, clips: [clip], takes };
       notify(`録音完了（${fmtTime(channels[0].length / sampleRate)}）`);
     }
@@ -287,8 +307,12 @@ export default function App() {
     const lane = projectRef.current.tracks.find((t) => t.armed);
     if (!lane) { notify("RECアームされたレーンがありません"); return; }
     try {
-      const punch = selection && laneClip(lane) ? selection : null;
-      const startSec = punch ? Math.max(0, punch.start - 2) : playhead;
+      // YouTube選択中（歌う画面表示中）は動画が伴奏。頭出しして同時開始する。
+      const ytCtl = normalizeUtaite(projectRef.current.utaite).youtube
+        ? youtubeCtlRef.current : null;
+      const punch = !ytCtl && selection && laneClip(lane) ? selection : null;
+      const startSec = ytCtl ? 0 : punch ? Math.max(0, punch.start - 2) : playhead;
+      ytCtl?.seekToStart();
       if (countInBeats > 0) {
         notify("カウントイン…");
         await countIn(projectRef.current.bpm, countInBeats, setCountBeat);
@@ -297,8 +321,17 @@ export default function App() {
       const session = await startCapture();
       recRef.current = { session, laneId: lane.id, startSec, punch };
       setRecording(true);
-      startPlayback(startSec);
-      notify(punch ? "パンチイン録音中" : "録音中");
+      if (ytCtl) {
+        // プロジェクト再生はしない（旧ボーカルや伴奏ファイルと二重に鳴らさない）。
+        stopPlayback();
+        ytCtl.play();
+        notify(ytCtl.isReady()
+          ? "録音中（録音されるのは歌声だけです）"
+          : "録音中（プレーヤー準備中です。動画が始まらない場合は再生ボタンを押してください）");
+      } else {
+        startPlayback(startSec);
+        notify(punch ? "パンチイン録音中" : "録音中");
+      }
       const meterTick = () => {
         if (!recRef.current) return;
         const buf = session.recent();
@@ -313,7 +346,7 @@ export default function App() {
     } catch (e) {
       notify(micErrorMessage(e));
     }
-  }, [countInBeats, finishRecording, notify, playhead, selection, startPlayback]);
+  }, [countInBeats, finishRecording, notify, playhead, selection, startPlayback, stopPlayback]);
 
   /* ---- lanes / import / demo ---- */
   const addLane = () => {
@@ -540,6 +573,37 @@ export default function App() {
     }
     await toggleRecord();
   }, [toggleRecord]);
+
+  /** ずれ補正ステッパー: 状態を更新し、録音済み歌唱クリップがあれば同時にずらす。 */
+  const utaiteYoutubeOffset = useCallback((deltaMs: number) => {
+    const p = projectRef.current;
+    const state = normalizeUtaite(p.utaite);
+    if (!state.youtube) return;
+    const nextOffset = clampOffsetMs(state.youtube.offsetMs + deltaMs);
+    const actual = nextOffset - state.youtube.offsetMs;
+    if (actual === 0) return;
+    const vocal = findVocalLane(p);
+    const clip = vocal ? laneClip(vocal) : null;
+    const tracks = vocal && clip
+      ? p.tracks.map((t) => {
+          if (t.id !== vocal.id) return t;
+          const timing = shiftClipTiming(clip, actual);
+          return {
+            ...t,
+            clips: [{
+              ...clip,
+              startTime: timing.startTime, offset: timing.offset, duration: timing.duration,
+            }],
+          };
+        })
+      : p.tracks;
+    const next: AppProject = {
+      ...p, tracks,
+      utaite: { ...state, youtube: { ...state.youtube, offsetMs: nextOffset } },
+    };
+    projectRef.current = next;
+    setProject(next);
+  }, []);
 
   const utaiteFinish = useCallback(() => {
     const p = projectRef.current;
@@ -927,6 +991,9 @@ export default function App() {
           onSaveThumbnail={() => void utaiteSaveThumbnail()}
           onSavePostSet={(text) => void utaiteSavePostSet(text)}
           notify={notify}
+          onRegisterYoutubePlayer={(ctl) => { youtubeCtlRef.current = ctl; }}
+          onYoutubeOffset={utaiteYoutubeOffset}
+          onYoutubeEnded={() => { if (recordingRef.current) void finishRecording(); }}
         />
       )}
 

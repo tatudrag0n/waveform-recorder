@@ -29,6 +29,19 @@ export async function saveBytes(bytes: Uint8Array, fileName: string, mime = "app
   return fileName;
 }
 
+/**
+ * 外部URLを既定ブラウザで開く。Tauriではopenerプラグイン
+ * （capabilityで https/http のみ許可）、ブラウザでは新規タブ。
+ */
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("plugin:opener|open_url", { url, with: null });
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 export function pickFile(accept: string): Promise<File | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");

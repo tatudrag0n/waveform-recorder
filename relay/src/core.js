@@ -31,6 +31,17 @@
 // hash; later phone/client requests must match it (timing-safe compare).
 // Unregistered id, wrong token, and malformed id/token all return the
 // identical 404 response so the existence of an id is not leaked.
+//
+// One more route lives beside the MCP relay: GET /yt/search (YouTube
+// search relay, see ./youtube.js). It shares only the per-IP rate limiter
+// (in its own, stricter bucket) and touches no connection state.
+
+import {
+  DEFAULT_YT_SEARCH_RATE_LIMIT_PER_MINUTE,
+  YT_CORS_HEADERS,
+  handleYouTubeSearch,
+  ytErrorResponse,
+} from "./youtube.js";
 
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const DEFAULT_RATE_LIMIT_PER_MINUTE = 120;
@@ -74,11 +85,13 @@ export function isValidToken(value) {
  *   { kind: "root" }
  *   { kind: "phone", id }
  *   { kind: "mcp", id, pathToken }   pathToken may be null
+ *   { kind: "yt-search" }            exactly /yt/search
  *   { kind: "invalid" }              under /phone/ or /mcp/ but malformed
  *   null                             unknown path
  */
 export function parsePath(pathname) {
   if (pathname === "/") return { kind: "root" };
+  if (pathname === "/yt/search") return { kind: "yt-search" };
 
   let m = /^\/phone\/([^/]+)$/.exec(pathname);
   if (m) {
@@ -305,6 +318,10 @@ export function configFromEnv(env = {}) {
       env.RELAY_IP_RATE_LIMIT_PER_MINUTE,
       DEFAULT_IP_RATE_LIMIT_PER_MINUTE,
     ),
+    ytSearchRateLimitPerMinute: positiveIntOr(
+      env.RELAY_YT_SEARCH_RATE_LIMIT_PER_MINUTE,
+      DEFAULT_YT_SEARCH_RATE_LIMIT_PER_MINUTE,
+    ),
     maxConcurrentPerConnection: positiveIntOr(
       env.RELAY_MAX_CONCURRENT_PER_CONNECTION,
       DEFAULT_MAX_CONCURRENT_PER_CONNECTION,
@@ -376,8 +393,19 @@ export async function readBodyWithLimit(request, maxBytes) {
  * Fail-open: if the binding is missing or the limiter errors, requests
  * proceed. Availability of the relay wins over the abuse limit; the
  * per-connection limit and the 128/192-bit id/token entropy still apply.
+ *
+ * Buckets: the default bucket guards the MCP relay (1200/min/IP). The
+ * "yt-search" bucket guards YouTube search separately and much more
+ * strictly (20/min/IP, see youtube.js), so search traffic can neither
+ * exhaust the MCP budget nor be hidden inside it. `limitedResponse`
+ * builds the caller-visible 429 (JSON-RPC form for MCP, the /yt/search
+ * contract form for search).
  */
-async function checkIpRateLimit(request, env) {
+async function checkIpRateLimit(
+  request,
+  env,
+  { bucket = "default", limitedResponse = null } = {},
+) {
   if (!env.IP_LIMITER) return null;
   try {
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
@@ -386,10 +414,11 @@ async function checkIpRateLimit(request, env) {
     const stub = env.IP_LIMITER.get(env.IP_LIMITER.idFromName(`shard-${shard}`));
     const res = await stub.fetch("https://relay.internal/ip-check", {
       method: "POST",
-      headers: { "x-relay-ip-hash": ipHash },
+      headers: { "x-relay-ip-hash": ipHash, "x-relay-rate-bucket": bucket },
     });
     if (res.status === 429) {
       const retryAfter = res.headers.get("retry-after") || "60";
+      if (limitedResponse) return limitedResponse(retryAfter);
       return rpcErrorResponse(429, -32005, "Rate limit exceeded.", {
         "Retry-After": retryAfter,
       });
@@ -421,6 +450,44 @@ export const fetchHandler = {
           200,
           JSON.stringify({ ok: true, service: "utaite-relay" }),
         );
+      }
+
+      if (route.kind === "yt-search") {
+        if (request.method === "OPTIONS") {
+          // CORS preflight (desktop WebView); no credentials involved.
+          return new Response(null, {
+            status: 204,
+            headers: { ...YT_CORS_HEADERS },
+          });
+        }
+        if (request.method !== "GET") {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: "method_not_allowed",
+              message: "GETで検索してください",
+            }),
+            {
+              status: 405,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+                Allow: "GET, OPTIONS",
+                ...YT_CORS_HEADERS,
+              },
+            },
+          );
+        }
+        return await handleYouTubeSearch(request, env, {
+          checkRateLimit: () =>
+            checkIpRateLimit(request, env, {
+              bucket: "yt-search",
+              limitedResponse: (retryAfter) =>
+                ytErrorResponse("rate_limited", {
+                  "Retry-After": retryAfter,
+                }),
+            }),
+        });
       }
 
       if (route.kind === "mcp") {
@@ -468,9 +535,13 @@ export const fetchHandler = {
       return await stub.fetch(request);
     } catch {
       // Relay-side failure: still answer in JSON-RPC error form for MCP
-      // clients. (If the free-plan quota itself is exhausted, the Worker
-      // does not run at all and Cloudflare returns its own error; that
-      // case cannot be shaped here. See README.)
+      // clients, and in the /yt/search contract form for search. (If the
+      // free-plan quota itself is exhausted, the Worker does not run at
+      // all and Cloudflare returns its own error; that case cannot be
+      // shaped here. See README.)
+      if (route && route.kind === "yt-search") {
+        return ytErrorResponse("upstream");
+      }
       return relayErrorResponse();
     }
   },
@@ -764,10 +835,23 @@ export class IpRateLimiter {
     if (!ipHash || !SHA256_HEX_RE.test(ipHash)) {
       return jsonResponse(400, JSON.stringify({ error: "bad_request" }));
     }
-    let limiter = this.limiters.get(ipHash);
+    // Separate counter per bucket (see checkIpRateLimit): YouTube search
+    // gets its own strict limit and cannot consume the MCP budget.
+    // Unknown bucket values fall back to the default bucket. The header
+    // is only ever set by the Worker on this internal request.
+    const bucket =
+      request.headers.get("x-relay-rate-bucket") === "yt-search"
+        ? "yt-search"
+        : "default";
+    const key = `${bucket}:${ipHash}`;
+    let limiter = this.limiters.get(key);
     if (!limiter) {
-      limiter = new RateLimiter(this.config.ipRateLimitPerMinute);
-      this.limiters.set(ipHash, limiter);
+      limiter = new RateLimiter(
+        bucket === "yt-search"
+          ? this.config.ytSearchRateLimitPerMinute
+          : this.config.ipRateLimitPerMinute,
+      );
+      this.limiters.set(key, limiter);
     }
     const rate = limiter.check();
     if (this.limiters.size > 5000) this.prune();

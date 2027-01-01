@@ -83,6 +83,17 @@ public final class UtaiteFlow {
         public boolean characterOutline = false;
         public boolean lipSyncOn = true;
         public boolean swayOn = true;
+        // YouTubeカラオケ（公式埋め込み再生＋歌声だけ録音）。
+        // 伴奏は書き出しに含まれない。空なら未選択。
+        public String ytVideoId = "";
+        public String ytTitle = "";
+        public String ytChannel = "";
+        /** ずれ補正ms（-1000..1000、+で歌唱を前にずらす）。 */
+        public int ytOffsetMs = 0;
+
+        public boolean hasYoutube() {
+            return YoutubeKaraoke.isValidVideoId(ytVideoId);
+        }
 
         public Settings copy() {
             Settings s = new Settings();
@@ -107,6 +118,10 @@ public final class UtaiteFlow {
             s.characterOutline = characterOutline;
             s.lipSyncOn = lipSyncOn;
             s.swayOn = swayOn;
+            s.ytVideoId = ytVideoId;
+            s.ytTitle = ytTitle;
+            s.ytChannel = ytChannel;
+            s.ytOffsetMs = ytOffsetMs;
             return s;
         }
 
@@ -311,12 +326,25 @@ public final class UtaiteFlow {
 
     /** 投稿文の雛形（曲名とタグのみ。本文は本人が書く）。 */
     public static String postText(String title) {
+        return postText(title, null);
+    }
+
+    /**
+     * YouTubeカラオケ使用時は元動画リンク＋クレジット欄を足す。
+     * settings が null / 動画未選択なら従来どおり。
+     */
+    public static String postText(String title, Settings settings) {
         String t = title == null ? "" : title.trim();
         StringBuilder sb = new StringBuilder();
         if (!t.isEmpty()) {
             sb.append("『").append(t).append("』歌ってみた\n\n");
         } else {
             sb.append("歌ってみた\n\n");
+        }
+        if (settings != null && settings.hasYoutube()) {
+            sb.append(YoutubeKaraoke.creditText(settings.ytTitle,
+                    settings.ytChannel, settings.ytVideoId));
+            sb.append("\n\n");
         }
         sb.append("#歌ってみた #歌い手");
         if (!t.isEmpty()) {

@@ -18,12 +18,13 @@ OSのWebView2を使うためインストーラと実行ファイルは小さく�
   動画→投稿準備）を追加しました。立ち絵（口パク差分・音量連動リップシンク・
   ビート揺れ）、動画スタイル6種、歌詞字幕の自動タイミング、サムネイルと
   投稿文のセット保存に対応します。使い方は `FRONTEND-NOTES.md` を参照してください
+- v0.3.0でYouTubeカラオケ録音を追加しました（下記）
 - Windows実機でのビルドと動作確認はまだ行っていません
   exe生成はGitHub Actionsの初回実行で検証します
 
 ## バージョンと識別子
 
-- Windows版のバージョンは `0.2.0` です
+- Windows版のバージョンは `0.3.0` です
   Android版 `v2.12.0` とは別系統で番号を共有しません
   機能の対応関係はバージョン番号では判断できません
 - アプリ識別子は `com.mct.utaite` です
@@ -70,15 +71,17 @@ desktop/
 
 ## 権限の範囲
 
-プラグインは `dialog` と `fs` と `websocket` の3つです
+プラグインは `dialog` と `fs` と `websocket` と `opener` の4つです
 `websocket` はMCPリレー接続用です
 ブラウザのWebSocket APIはリレーが要求する
 `Authorization` ヘッダーを付けられないため
 Rust側クライアントであるこのプラグインが必要です
 Rust側のカスタムコマンドはありません
-`opener` は現時点で外部URLやフォルダを開く要件が確定していないため
-入れていません
-必要になった時点で理由と一緒に `Cargo.toml` とcapabilitiesへ追加します
+`opener` はYouTubeの検索ページを既定ブラウザで開くために使います
+（v0.3.0。APIキーを取得しない方針のため、動画探しは検索ページ→
+URL貼り付けの導線です）。許可は `opener:allow-open-url` と
+`opener:allow-default-urls`（http/https/mailto/tel）だけで、
+開くURLはフロントエンド側でYouTube検索ページに固定しています
 
 `src-tauri/capabilities/default.json` の権限は最小限です
 
@@ -109,9 +112,34 @@ Rust側のカスタムコマンドはありません
   カメラなど他の権限はプラットフォーム既定の流れのままです
 
 CSPは自前リソースとMCPリレー `utaite.mct-official.com` への
-HTTPSとWSS接続だけを許可しています
-外部フォントや外部APIを読み込む場合は `tauri.conf.json` の
-`app.security.csp` の見直しが必要です
+HTTPSとWSS接続を許可しています
+YouTubeカラオケ録音のため、公式IFrame Player用に
+`frame-src https://www.youtube.com https://www.youtube-nocookie.com`、
+`script-src` に `https://www.youtube.com`（IFrame API）、
+`img-src` に `https://i.ytimg.com` を追加しています
+`object-src 'none'` などの硬化は維持しています
+
+## YouTubeカラオケ録音（v0.3.0）
+
+「歌う」画面から、カラオケ動画を流しながらマイク録音できます
+
+- 検索はYouTubeの検索ページを既定ブラウザで開く形です
+  （APIキーは取得しません）。カラオケ優先トグルONで検索ワードに
+  「カラオケ」を足します。見つけた動画のURLを貼れば流しながら
+  録音できます（watch・youtu.be・shorts・live・embed対応）
+- 再生は公式IFrame Player埋め込みのみです
+  **YouTube音源のダウンロード・抽出・保存は一切しません**
+  録音されるのはマイクの歌声だけで、**伴奏は書き出しに含まれません**
+  伴奏入りの投稿には、許諾済みの伴奏ファイルを取り込んでください
+- 録音ボタンを押すとカウントインのあと、動画が頭から流れると同時に
+  録音が始まります。止めると動画も止まります
+  動画が最後まで再生された場合も録音を止めます
+- ずれ補正ステッパー（±50ms、+で歌を前に）で、録音後の歌唱クリップの
+  位置を調整できます。設定値はプロジェクトに保存されます
+- 伴奏レーンが無くても仕上げ・動画・投稿へ進めます（歌声のみで成立）
+  投稿文には元動画リンクとクレジット欄が入ります
+- 埋め込み再生が許可されていない動画（エラー101/150）は再生できません
+  別のカラオケ動画を選んでください
 
 ## ローカル開発
 

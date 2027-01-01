@@ -324,6 +324,42 @@ html[data-dark="1"] .utaite-preview-wrap { background: color-mix(in srgb, var(--
 .take-list { display: flex; flex-direction: column; gap: 4px; }
 .utaite-screen .take-row { min-height: 50px; font-size: 15px; padding: 4px 0; }
 
+/* YouTubeカラオケ録音（歌う画面） */
+.sing-yt { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(320px, 1fr);
+  gap: 14px; align-items: start; width: min(1120px, 100%); margin: 0 auto; }
+.sing-yt-left, .sing-yt-right { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.sing-yt-right .lyrics-box { min-height: 96px; }
+.yt-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border: 1px solid rgba(0,0,0,.28); border-radius: 4px;
+  background: color-mix(in srgb, var(--chassis) 92%, white); }
+.yt-entry { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; min-height: 96px; padding: 16px; font: inherit; color: var(--text);
+  border: 2.5px dashed color-mix(in srgb, var(--text) 50%, transparent); border-radius: 4px;
+  background: transparent; cursor: pointer; }
+.yt-entry:hover { border-color: var(--accent); }
+.yt-search { display: flex; flex-direction: column; gap: 8px; }
+.yt-search-row { display: flex; gap: 8px; align-items: stretch; }
+.yt-search-row .key { min-height: 50px; white-space: nowrap; }
+.yt-url-input { min-height: 56px; font-size: 16.5px; font-weight: 700; }
+.yt-search .toggle-line { min-height: 48px; }
+.yt-error { font-size: 14.5px; font-weight: 700; line-height: 1.55; color: #B3261E; }
+html[data-dark="1"] .yt-error { color: #FF9D94; }
+.yt-result-meta { font-size: 13.5px; font-weight: 600; color: var(--muted); }
+.yt-player-wrap { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 4px; overflow: hidden; }
+.yt-player-host, .yt-player-host iframe { width: 100%; height: 100%; border: 0; display: block; }
+.yt-now { font-size: 16px; font-weight: 800; line-height: 1.45; }
+.yt-offset { display: flex; flex-direction: column; gap: 8px; }
+.yt-stepper { display: flex; align-items: center; gap: 8px; }
+.yt-stepper > button { font: inherit; font-size: 15px; font-weight: 800; min-height: 44px;
+  padding: 8px 16px; border-radius: 3px; border: 1px solid rgba(0,0,0,.35);
+  background: var(--key); color: var(--key-text); box-shadow: 0 2px 0 rgba(0,0,0,.4); cursor: pointer; }
+.yt-stepper > button:active { transform: translateY(2px); box-shadow: 0 0 0 rgba(0,0,0,.4); }
+.yt-offset-val { min-width: 84px; text-align: center; font-size: 17px; font-weight: 800;
+  font-variant-numeric: tabular-nums; }
+@media (max-width: 1020px) {
+  .sing-yt { grid-template-columns: 1fr; }
+}
+
 /* 仕上げ・動画（詳細） */
 .segmented { display: flex; gap: 6px; }
 .segmented button { flex: 1; font: inherit; font-size: 16px; font-weight: 700; min-height: 52px; padding: 8px 6px;

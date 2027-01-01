@@ -21,6 +21,11 @@ routes = [
 [observability]
 enabled = false
 
+# Secret (never a var, never committed): YOUTUBE_API_KEY enables
+# GET /yt/search (YouTube search relay, see README). Set it with
+# `wrangler secret put YOUTUBE_API_KEY`. While unset, /yt/search
+# answers 503 search_not_configured and the MCP relay is unaffected.
+
 [vars]
 # Protocol/abuse limits (see README). Values are strings in wrangler vars.
 RELAY_TIMEOUT_MS = "180000"

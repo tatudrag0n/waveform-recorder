@@ -66,8 +66,14 @@ import android.widget.TextView;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.Toast;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import java.io.BufferedOutputStream;
+import java.io.InputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -77,7 +83,9 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -212,6 +220,15 @@ public class MainActivity extends Activity {
     private ProgressBar flowExportProgress;
     private ImageView flowPreviewView;
     private TextView flowStatusLabel;
+    // YouTubeカラオケ (v2.14.0): URL貼り付けと埋め込みプレーヤー。
+    // 動画探しはYouTube検索ページをブラウザで開く（APIキー不使用）。
+    private String ytUrlInput = "";
+    private String ytUrlMessage = "";
+    private WebView ytWebView;
+    private String ytLoadedVideoId = "";
+    private String ytPlayerError = "";
+    /** 次の録音開始でプレーヤーを頭出し再生する（歌うステップ）。 */
+    private boolean ytSyncArmed = false;
     // Trim mode: pending fractions while handles are being dragged.
     private boolean trimMode = false;
     private int trimBackupStart = 0;
@@ -453,6 +470,7 @@ public class MainActivity extends Activity {
         stopPlayback();
         stopOverdub();
         if (recording) stopRecordingInternal(false);
+        destroyYtPlayer();
         super.onDestroy();
     }
 
@@ -2513,6 +2531,7 @@ public class MainActivity extends Activity {
 
     private void closeOverlay() {
         if (overlayPage == null) return;
+        destroyYtPlayer();
         updateFlowChrome(false);
         overlayOpen = false;
         flowOpen = false;
@@ -4158,6 +4177,7 @@ public class MainActivity extends Activity {
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             startRecording();
         } else if (requestCode == REQ_RECORD) {
+            ytSyncArmed = false;
             toast("マイク権限が必要です");
         } else if (requestCode == REQ_NOTIFICATIONS) {
             boolean granted = grantResults.length > 0
@@ -4179,6 +4199,7 @@ public class MainActivity extends Activity {
         int minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuffer <= 0) {
+            ytSyncArmed = false;
             toast("この端末では48kHz録音が使えません");
             return;
         }
@@ -4194,6 +4215,7 @@ public class MainActivity extends Activity {
             record = createAudioRecord(MediaRecorder.AudioSource.MIC, minBuffer);
         }
         if (record == null) {
+            ytSyncArmed = false;
             toast("録音を開始できませんでした");
             return;
         }
@@ -4222,7 +4244,9 @@ public class MainActivity extends Activity {
         startRecordPulse();
         updateControls();
 
-        final boolean overdub = !tracks.isEmpty() && mixPcm != null;
+        // YouTube再生中は伴奏ファイルの重ね再生をしない（二重防止）。
+        final boolean overdub = !ytSyncArmed
+                && !tracks.isEmpty() && mixPcm != null;
         short[] overdubSlice = overdub ? mixPcm : null;
         if (overdub && recordMode == 2) {
             int[] trim = currentTrimFrames();
@@ -4238,6 +4262,10 @@ public class MainActivity extends Activity {
                 if (countIn) {
                     playCountIn();
                     if (!recording) return;
+                }
+                if (ytSyncArmed && flow.hasYoutube()) {
+                    // カウントイン後、頭出し再生と録音を同時に始める。
+                    handler.post(() -> ytPlayerCommand("ytRestart"));
                 }
                 audioRecord.startRecording();
                 if (overdub) startOverdubPlayback(overdubPcm, recordMode == 2);
@@ -4433,6 +4461,7 @@ public class MainActivity extends Activity {
     private void stopRecordingInternal(boolean keepAudio) {
         if (!recording && audioRecord == null) return;
         recording = false;
+        if (ytSyncArmed) ytPlayerCommand("ytPause");
         recordPaused = false;
         stopRecordPulse();
         stopOverdub();
@@ -4485,7 +4514,12 @@ public class MainActivity extends Activity {
                 && tracks.size() < MAX_TRACKS) {
             short[] recorded = recordBuffer.snapshot();
             String name = "録音" + (tracks.size() + 1);
-            tracks.add(new Mixer.Track(name, recorded));
+            Mixer.Track recordedTrack = new Mixer.Track(name, recorded);
+            if (ytSyncArmed && flow.hasYoutube()) {
+                recordedTrack.offsetMs =
+                        YoutubeKaraoke.vocalTrackOffsetMs(flow.ytOffsetMs);
+            }
+            tracks.add(recordedTrack);
             selectedTrack = tracks.size() - 1;
             lastVideoUri = null;
             lastAudioUri = null;
@@ -4497,6 +4531,7 @@ public class MainActivity extends Activity {
             if (mixPcm != null) refreshWaveformForMix();
         }
         recordBuffer = null;
+        ytSyncArmed = false;
         updateControls();
         if (flowOpen && keepAudio) {
             flow.finished = false;
@@ -5415,6 +5450,10 @@ public class MainActivity extends Activity {
         d.flowCharacterOutline = flow.characterOutline;
         d.flowLipSyncOn = flow.lipSyncOn;
         d.flowSwayOn = flow.swayOn;
+        d.flowYtVideoId = flow.ytVideoId;
+        d.flowYtTitle = flow.ytTitle;
+        d.flowYtChannel = flow.ytChannel;
+        d.flowYtOffsetMs = flow.ytOffsetMs;
         for (int i = 0; i < tracks.size(); i++) {
             Mixer.Track t = tracks.get(i);
             if (t.file == null || t.file.isEmpty()) {
@@ -5682,6 +5721,11 @@ public class MainActivity extends Activity {
         flow.characterOutline = fresh.characterOutline;
         flow.lipSyncOn = fresh.lipSyncOn;
         flow.swayOn = fresh.swayOn;
+        flow.ytVideoId = fresh.ytVideoId;
+        flow.ytTitle = fresh.ytTitle;
+        flow.ytChannel = fresh.ytChannel;
+        flow.ytOffsetMs = fresh.ytOffsetMs;
+        clearYtTransientState();
     }
 
     private void applyFlowData(ProjectStore.ProjectData data) {
@@ -5712,6 +5756,13 @@ public class MainActivity extends Activity {
         flow.characterOutline = data.flowCharacterOutline;
         flow.lipSyncOn = data.flowLipSyncOn;
         flow.swayOn = data.flowSwayOn;
+        flow.ytVideoId = data.flowYtVideoId == null
+                ? "" : data.flowYtVideoId;
+        flow.ytTitle = data.flowYtTitle == null ? "" : data.flowYtTitle;
+        flow.ytChannel = data.flowYtChannel == null
+                ? "" : data.flowYtChannel;
+        flow.ytOffsetMs = YoutubeKaraoke.clampOffsetMs(data.flowYtOffsetMs);
+        clearYtTransientState();
         flowUndoSnapshot = null;
         flowFinishSummary = flow.finished ? "仕上げ済みです" : "";
         flowVocalBlobs = null;
@@ -8725,7 +8776,11 @@ public class MainActivity extends Activity {
     }
 
     private View buildFlowPanel() {
-        updateFlowChrome(flowCharacterMode || flow.step >= 3);
+        updateFlowChrome(flowCharacterMode || flow.step >= 3
+                || (flow.step == 1 && flow.hasYoutube()));
+        if (flow.step != 1 && !recording && ytWebView != null) {
+            ytPlayerCommand("ytPause");
+        }
         Themes.Theme t = theme();
         flowRecordButton = null;
         flowFinishButton = null;
@@ -8864,8 +8919,10 @@ public class MainActivity extends Activity {
             }
             if (flow.simpleMode && flow.step == 0
                     && flowAccompanimentTrack() == null
-                    && flowVocalTrack() == null) {
-                toast("先に伴奏を選んでください。デモで試すこともできます");
+                    && flowVocalTrack() == null
+                    && !flow.hasYoutube()) {
+                toast("先に伴奏を選んでください。"
+                        + "YouTubeで探すこともできます");
                 return;
             }
             if (flow.simpleMode && flow.step == 1) {
@@ -8900,7 +8957,7 @@ public class MainActivity extends Activity {
     private boolean flowStepDone(int step) {
         switch (step) {
             case 0: return flowAccompanimentTrack() != null
-                    || flowVocalTrack() != null;
+                    || flowVocalTrack() != null || flow.hasYoutube();
             case 1: return flowVocalTrack() != null;
             case 2: return flow.finished;
             case 3: return lastVideoUri != null;
@@ -8911,8 +8968,10 @@ public class MainActivity extends Activity {
 
     private String flowStepGuide() {
         switch (flow.step) {
-            case 0: return "伴奏を選んで、歌詞を貼るだけ（歌詞は任意）";
-            case 1: return "ヘッドホンを付けて、伴奏を聴きながら歌う";
+            case 0: return "伴奏ファイルかYouTubeを選んで、歌詞を貼るだけ";
+            case 1: return flow.hasYoutube()
+                    ? "ヘッドホンを付けて、YouTubeを聴きながら歌う"
+                    : "ヘッドホンを付けて、伴奏を聴きながら歌う";
             case 2: return "ボタン1つで音程・ハモリ・音量を整える";
             case 3: return "スタイルとサイズを選んでプレビュー→書き出し";
             default: return "動画・サムネイル・投稿文をまとめて共有";
@@ -8923,7 +8982,8 @@ public class MainActivity extends Activity {
         Mixer.Track acc = flowAccompanimentTrack();
         Mixer.Track vocal = flowVocalTrack();
         StringBuilder sb = new StringBuilder();
-        sb.append("伴奏 ").append(acc == null ? "なし" : "あり");
+        sb.append("伴奏 ").append(acc != null ? "あり"
+                : flow.hasYoutube() ? "YouTube" : "なし");
         sb.append(" / ボーカル ").append(vocal == null ? "なし" : "あり");
         sb.append(" / 仕上げ ").append(flow.finished ? "済" : "未");
         sb.append(" / 動画 ").append(lastVideoUri == null ? "未" : "済");
@@ -8950,54 +9010,390 @@ public class MainActivity extends Activity {
             @Override public void afterTextChanged(Editable s) {}
         });
         content.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
 
-        Mixer.Track acc = flowAccompanimentTrack();
+        // URL貼り付けが主役。探すボタンはYouTube検索ページを開く。
+        addYtUrlRow(content);
+        addYtSelectedRow(content);
+
         LinearLayout row = flowRow();
-        Button importAcc = primaryButton(acc == null
-                ? "伴奏ファイルを選ぶ" : "伴奏を追加");
-        importAcc.setTextSize(15);
+        addAccompanimentFileButtons(row, false, 48);
+        content.addView(row);
+        Mixer.Track acc = flowAccompanimentTrack();
+        if (acc != null && !flow.hasYoutube()) {
+            content.addView(flowGuide("伴奏: " + acc.name + "（"
+                    + WaveMath.formatTime(acc.pcm.length
+                            / (double) SAMPLE_RATE) + "）"));
+        }
+
+        {
+            content.addView(sectionLabel("歌詞（字幕になります・任意）"));
+            EditText lyrics = flowTextInput(
+                    "歌詞をここに貼り付け（1行が1字幕）", flow.lyrics, true);
+            lyrics.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s,
+                                                        int a, int b,
+                                                        int c) {}
+                @Override public void onTextChanged(CharSequence s, int a,
+                                                    int b, int c) {
+                    flow.lyrics = s.toString();
+                    if (!loadingProject) markDirty();
+                }
+                @Override public void afterTextChanged(Editable s) {}
+            });
+            content.addView(lyrics, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+    }
+
+    /** 伴奏ファイル取り込み＋デモ。検索を開いている間も残す。 */
+    private void addAccompanimentFileButtons(LinearLayout row,
+                                             boolean first) {
+        addAccompanimentFileButtons(row, first, 54);
+    }
+
+    private void addAccompanimentFileButtons(LinearLayout row,
+                                             boolean first,
+                                             int heightDp) {
+        Mixer.Track acc = flowAccompanimentTrack();
+        Button importAcc = first
+                ? primaryButton(acc == null
+                        ? "伴奏ファイルを選ぶ" : "伴奏を追加")
+                : secondaryButton(acc == null ? "伴奏ファイル" : "伴奏を追加");
+        importAcc.setTextSize(first ? 15 : 13);
         importAcc.setSingleLine(true);
         importAcc.setEnabled(tracks.size() < MAX_TRACKS && !recording);
         importAcc.setOnClickListener(v -> {
             flowImportAccompaniment = true;
             onImportButton();
         });
-        row.addView(importAcc, flowWeightLp(56, true));
+        row.addView(importAcc, flowWeightLp(heightDp, first));
         Button demo = secondaryButton("デモで試す");
         demo.setTextSize(13);
         demo.setSingleLine(true);
         demo.setOnClickListener(v -> addFlowDemo());
-        row.addView(demo, flowWeightLp(56, false));
-        content.addView(row);
-        if (acc != null) {
-            content.addView(flowGuide("伴奏: " + acc.name + "（"
-                    + WaveMath.formatTime(
-                            acc.pcm.length / (double) SAMPLE_RATE) + "）"));
-        } else {
-            content.addView(flowGuide(
-                    "MP3・WAVなどの伴奏ファイルが使えます"));
-        }
+        row.addView(demo, flowWeightLp(heightDp, false));
+    }
 
-        content.addView(sectionLabel("歌詞（字幕になります・任意）"));
-        EditText lyrics = flowTextInput(
-                "歌詞をここに貼り付け（1行が1字幕）", flow.lyrics, true);
-        lyrics.addTextChangedListener(new TextWatcher() {
+    /** 選択済み動画の表示と解除。未選択なら何も出さない。 */
+    private void addYtSelectedRow(LinearLayout content) {
+        if (!flow.hasYoutube()) return;
+        LinearLayout row = flowRow();
+        String label = flow.ytTitle.isEmpty()
+                ? flow.ytVideoId : flow.ytTitle;
+        if (!flow.ytChannel.isEmpty()) {
+            label += "（" + flow.ytChannel + "）";
+        }
+        TextView selected = flowGuide("YouTube: " + label);
+        selected.setTextColor(theme().text);
+        row.addView(selected, flowWeightLp(40, true));
+        Button clear = secondaryButton("解除");
+        clear.setTextSize(13);
+        clear.setSingleLine(true);
+        clear.setContentDescription("YouTube動画の選択を解除");
+        clear.setOnClickListener(v -> clearYoutubeVideo());
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(
+                dp(76), dp(40));
+        clearLp.leftMargin = dp(6);
+        row.addView(clear, clearLp);
+        content.addView(row);
+        content.addView(flowGuide(
+                "伴奏はYouTubeで再生します。録音と書き出しは歌声だけです"));
+    }
+
+    /**
+     * URL貼り付け欄（主役）と「YouTubeで探す」。
+     * 探すボタンは曲名＋カラオケの検索ページをブラウザで開く。
+     * 見つけた動画のURLを貼れば、そのまま流しながら録音できる。
+     */
+    private void addYtUrlRow(LinearLayout content) {
+        content.addView(sectionLabel("YouTubeカラオケで歌う"));
+        EditText url = flowTextInput(
+                "見つけた動画のURLをここに貼る", ytUrlInput, false);
+        url.setTag("yt-url-input");
+        url.setTextSize(16);
+        url.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a,
                                                     int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a,
                                                 int b, int c) {
-                flow.lyrics = s.toString();
-                if (!loadingProject) markDirty();
+                ytUrlInput = s.toString();
             }
             @Override public void afterTextChanged(Editable s) {}
         });
-        content.addView(lyrics, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        content.addView(url, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+        LinearLayout row = flowRow();
+        Button decide = primaryButton("このURLで歌う");
+        decide.setTextSize(15);
+        decide.setSingleLine(true);
+        decide.setContentDescription("貼ったURLの動画を使う");
+        decide.setOnClickListener(v -> {
+            String id = YoutubeKaraoke.parseVideoId(ytUrlInput);
+            if (id == null) {
+                ytUrlMessage = "URLを確認してください。共有リンクが使えます";
+                refreshFlowPanel();
+                return;
+            }
+            ytUrlMessage = "";
+            ytUrlInput = "";
+            boolean same = id.equals(flow.ytVideoId);
+            selectYoutubeVideo(id, same ? flow.ytTitle : "",
+                    same ? flow.ytChannel : "");
+        });
+        row.addView(decide, flowWeightLp(50, true));
+        Button search = secondaryButton("YouTubeで探す");
+        search.setTextSize(15);
+        search.setSingleLine(true);
+        search.setContentDescription(
+                "YouTubeの検索ページをブラウザで開く");
+        search.setOnClickListener(v -> openYoutubeSearchPage());
+        row.addView(search, flowWeightLp(50, false));
+        content.addView(row);
+        content.addView(flowGuide(ytUrlMessage.isEmpty()
+                ? "探すボタンで検索ページが開きます"
+                : ytUrlMessage));
+    }
+
+    /** 曲名＋カラオケのYouTube検索ページをブラウザで開く。 */
+    private void openYoutubeSearchPage() {
+        String title = titleText == null ? "" : titleText.trim();
+        if (title.isEmpty()) {
+            ytUrlMessage = "先に曲名を入れてください";
+            refreshFlowPanel();
+            return;
+        }
+        ytUrlMessage = "";
+        String page = YoutubeKaraoke.searchPageUrl(title, true);
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(page)));
+        } catch (Exception e) {
+            ytUrlMessage = "開けませんでした。URLを貼ってください";
+            refreshFlowPanel();
+        }
+    }
+
+    private void selectYoutubeVideo(String videoId, String title,
+                                    String channel) {
+        if (!YoutubeKaraoke.isValidVideoId(videoId)) return;
+        flow.ytVideoId = videoId;
+        flow.ytTitle = title == null ? "" : title;
+        flow.ytChannel = channel == null ? "" : channel;
+        ytPlayerError = "";
+        if (!videoId.equals(ytLoadedVideoId) && ytWebView != null) {
+            ytPlayerCommand("ytPause");
+        }
+        markDirty();
+        refreshFlowPanel();
+    }
+
+    private void clearYoutubeVideo() {
+        flow.ytVideoId = "";
+        flow.ytTitle = "";
+        flow.ytChannel = "";
+        ytPlayerError = "";
+        destroyYtPlayer();
+        markDirty();
+        refreshFlowPanel();
+    }
+
+    /** プロジェクト切替時にURL欄・プレーヤーの一時状態を捨てる。 */
+    private void clearYtTransientState() {
+        ytUrlInput = "";
+        ytUrlMessage = "";
+        ytPlayerError = "";
+        ytSyncArmed = false;
+        destroyYtPlayer();
+    }
+
+    // ---- YouTubeプレーヤー（公式IFrame埋め込み）
+
+    private WebView ensureYtWebView() {
+        if (ytWebView != null) return ytWebView;
+        WebView web = new WebView(this);
+        web.setBackgroundColor(Color.BLACK);
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        web.setWebChromeClient(new WebChromeClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view,
+                                                    String url) {
+                // 埋め込み再生に必要なYouTube系だけ通し、外へ出さない。
+                return !(url.startsWith("https://www.youtube.com/")
+                        || url.startsWith("https://youtube.com/")
+                        || url.startsWith("https://m.youtube.com/")
+                        || url.startsWith(
+                                "https://www.youtube-nocookie.com/")
+                        || url.startsWith("https://accounts.google.com/"));
+            }
+        });
+        web.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void onReady(int arg) {
+                handler.post(() -> ytPlayerError = "");
+            }
+
+            @JavascriptInterface
+            public void onState(int state) {
+                // 状態表示はプレーヤー自体が出す。ここでは何もしない。
+            }
+
+            @JavascriptInterface
+            public void onError(int code) {
+                handler.post(() -> {
+                    ytPlayerError =
+                            YoutubeKaraoke.playerError(code).message;
+                    if (flowOpen && flow.step == 1 && !recording) {
+                        refreshFlowPanel();
+                    }
+                });
+            }
+        }, "AndroidYt");
+        ytWebView = web;
+        return web;
+    }
+
+    /** 16:9のプレーヤー枠を付ける。再構築時は同じWebViewを移す。 */
+    private void addYtPlayer(LinearLayout content) {
+        WebView web = ensureYtWebView();
+        if (web.getParent() instanceof ViewGroup) {
+            ((ViewGroup) web.getParent()).removeView(web);
+        }
+        if (!flow.ytVideoId.equals(ytLoadedVideoId)) {
+            ytLoadedVideoId = flow.ytVideoId;
+            ytPlayerError = "";
+            web.loadDataWithBaseURL(YoutubeKaraoke.PLAYER_ORIGIN + "/",
+                    YoutubeKaraoke.embedHtml(flow.ytVideoId),
+                    "text/html", "UTF-8", null);
+        }
+        float density = getResources().getDisplayMetrics().density;
+        int screenWidthDp = (int) (getResources()
+                .getDisplayMetrics().widthPixels / density);
+        int screenHeightDp = (int) (getResources()
+                .getDisplayMetrics().heightPixels / density);
+        int widthDp = screenWidthDp - 32;
+        int heightDp = widthDp * 9 / 16;
+        int capDp = Math.max(120, Math.min(220, screenHeightDp / 4));
+        if (heightDp > capDp) {
+            heightDp = capDp;
+            widthDp = heightDp * 16 / 9;
+        }
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        TextView placeholder = new TextView(this);
+        placeholder.setText("YouTubeプレーヤー");
+        placeholder.setTextColor(Color.WHITE);
+        placeholder.setTextSize(14);
+        placeholder.setGravity(Gravity.CENTER);
+        frame.addView(placeholder, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        frame.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                dp(Math.max(160, widthDp)), dp(Math.max(90, heightDp)));
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(4);
+        web.setContentDescription("YouTubeプレーヤー: "
+                + (flow.ytTitle.isEmpty() ? flow.ytVideoId : flow.ytTitle));
+        content.addView(frame, lp);
+    }
+
+    private void ytPlayerCommand(String function) {
+        if (ytWebView == null) return;
+        ytWebView.evaluateJavascript(
+                "if(window." + function + ")" + function + "();", null);
+    }
+
+    /** フロー画面を閉じたら破棄して音を止める。 */
+    private void destroyYtPlayer() {
+        ytSyncArmed = false;
+        if (ytWebView == null) {
+            ytLoadedVideoId = "";
+            return;
+        }
+        WebView web = ytWebView;
+        ytWebView = null;
+        ytLoadedVideoId = "";
+        try {
+            web.evaluateJavascript(
+                    "if(window.ytPause)ytPause();", null);
+            web.loadUrl("about:blank");
+            if (web.getParent() instanceof ViewGroup) {
+                ((ViewGroup) web.getParent()).removeView(web);
+            }
+            web.removeJavascriptInterface("AndroidYt");
+            web.destroy();
+        } catch (Exception ignored) {
+            // 破棄失敗でも参照は切れている。
+        }
+    }
+
+    /** ずれ補正を歌唱（とハモリ）トラックへ反映する。 */
+    private void applyYtOffsetToVocal() {
+        int offset = YoutubeKaraoke.vocalTrackOffsetMs(flow.ytOffsetMs);
+        boolean changed = false;
+        Mixer.Track vocal = flowVocalTrack();
+        if (vocal != null && vocal.offsetMs != offset) {
+            vocal.offsetMs = offset;
+            changed = true;
+        }
+        for (Mixer.Track t : tracks) {
+            if (TrackRole.HARMONY.equals(TrackRole.normalize(t.role))
+                    && t.offsetMs != offset) {
+                t.offsetMs = offset;
+                changed = true;
+            }
+        }
+        if (changed) {
+            scheduleRender();
+            markDirty();
+        }
     }
 
     // ---- step 1: 録音
     private void buildFlowStepRecord(LinearLayout content) {
+        boolean yt = flow.hasYoutube();
+        if (yt) {
+            addYtPlayer(content);
+            if (!ytPlayerError.isEmpty()) {
+                LinearLayout errorRow = flowRow();
+                TextView error = flowGuide(ytPlayerError);
+                errorRow.addView(error, flowWeightLp(44, true));
+                Button choose = secondaryButton("別の動画を選ぶ");
+                choose.setTextSize(13);
+                choose.setSingleLine(true);
+                choose.setOnClickListener(v -> {
+                    flow.step = 0;
+                    markDirty();
+                    refreshFlowPanel();
+                });
+                errorRow.addView(choose, flowWeightLp(44, false));
+                content.addView(errorRow);
+            }
+            LinearLayout transport = flowRow();
+            String[][] transportButtons = {
+                    {"▶ 再生", "ytPlay"},
+                    {"❚❚ 一時停止", "ytPause"},
+                    {"⏮ 頭出し", "ytSeekStart"}};
+            for (int i = 0; i < transportButtons.length; i++) {
+                final String command = transportButtons[i][1];
+                Button b = secondaryButton(transportButtons[i][0]);
+                b.setTextSize(13);
+                b.setSingleLine(true);
+                b.setOnClickListener(v -> ytPlayerCommand(command));
+                transport.addView(b, flowWeightLp(40, i == 0));
+            }
+            content.addView(transport);
+        }
+
         content.addView(sectionLabel("歌詞"));
         EditText lyrics = flowTextInput(
                 "歌詞を貼ると、歌いながら見られます", flow.lyrics, true);
@@ -9014,11 +9410,58 @@ public class MainActivity extends Activity {
         content.addView(lyrics, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        if (flow.simpleMode && flowVocalTrack() == null && !recording) {
+        if (yt) {
+            LinearLayout offsetRow = flowRow();
+            TextView offsetTitle = flowGuide("ずれ補正");
+            offsetRow.addView(offsetTitle, flowWeightLp(40, true));
+            TextView offsetValue = new TextView(this);
+            offsetValue.setText(YoutubeKaraoke.offsetLabel(flow.ytOffsetMs));
+            offsetValue.setTextSize(13);
+            offsetValue.setTextColor(theme().text);
+            offsetValue.setGravity(Gravity.CENTER);
+            offsetValue.setSingleLine(true);
+            Button minus = secondaryButton("-50ms");
+            minus.setTextSize(13);
+            minus.setSingleLine(true);
+            minus.setContentDescription("歌唱を50ミリ秒後ろへずらす");
+            minus.setOnClickListener(v -> {
+                flow.ytOffsetMs = YoutubeKaraoke.stepOffsetMs(
+                        flow.ytOffsetMs, -YoutubeKaraoke.OFFSET_STEP_MS);
+                offsetValue.setText(
+                        YoutubeKaraoke.offsetLabel(flow.ytOffsetMs));
+                applyYtOffsetToVocal();
+                markDirty();
+            });
+            offsetRow.addView(minus, flowWeightLp(40, false));
+            offsetRow.addView(offsetValue, flowWeightLp(40, false));
+            Button plus = secondaryButton("+50ms");
+            plus.setTextSize(13);
+            plus.setSingleLine(true);
+            plus.setContentDescription("歌唱を50ミリ秒前へずらす");
+            plus.setOnClickListener(v -> {
+                flow.ytOffsetMs = YoutubeKaraoke.stepOffsetMs(
+                        flow.ytOffsetMs, YoutubeKaraoke.OFFSET_STEP_MS);
+                offsetValue.setText(
+                        YoutubeKaraoke.offsetLabel(flow.ytOffsetMs));
+                applyYtOffsetToVocal();
+                markDirty();
+            });
+            offsetRow.addView(plus, flowWeightLp(40, false));
+            content.addView(offsetRow);
+            Mixer.Track ytVocal = flowVocalTrack();
+            content.addView(flowGuide(recording
+                    ? "録音中です。歌声だけが録音されます"
+                    : (ytVocal == null ? "まだ歌唱なし。"
+                            : "歌唱あり: " + ytVocal.name + "。")
+                            + "●で頭出し再生と録音が同時に始まります"));
+        } else if (flow.simpleMode && flowVocalTrack() == null
+                && !recording) {
             content.addView(flowGuide(
                     "●を押すと伴奏が流れます。マイク許可が出たら許可してください"));
         }
+        Mixer.Track vocal = flowVocalTrack();
         LinearLayout optionRow = flowRow();
+        if (!yt || !flow.simpleMode) {
         CheckBox countInBox = new CheckBox(this);
         countInBox.setText("カウントイン");
         countInBox.setSingleLine(true);
@@ -9031,13 +9474,13 @@ public class MainActivity extends Activity {
             markDirty();
         });
         if (!flow.simpleMode) {
-            optionRow.addView(countInBox, flowWeightLp(48, true));
+            optionRow.addView(countInBox, flowWeightLp(44, true));
         }
-        Mixer.Track vocal = flowVocalTrack();
         TextView takeLabel = flowGuide(vocal == null
                 ? "まだ歌唱なし" : "歌唱あり: " + vocal.name);
-        optionRow.addView(takeLabel, flowWeightLp(48, false));
+        optionRow.addView(takeLabel, flowWeightLp(44, false));
         content.addView(optionRow);
+        }
 
         flowRecordButton = primaryButton(recording
                 ? "■ 止める" : "● 録音する");
@@ -9050,12 +9493,13 @@ public class MainActivity extends Activity {
             if (recordModeKeyRef != null) {
                 recordModeKeyRef.setText(recordModeLabel());
             }
+            if (!recording && flow.hasYoutube()) ytSyncArmed = true;
             onRecordButton();
             handler.postDelayed(this::refreshFlowPanel, 350);
         });
         LinearLayout recRow = flowRow();
         recRow.addView(flowRecordButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(yt ? 56 : 64)));
         content.addView(recRow);
 
         LinearLayout actions = flowRow();
@@ -9064,6 +9508,7 @@ public class MainActivity extends Activity {
         audition.setSingleLine(true);
         audition.setEnabled(!tracks.isEmpty() && !recording);
         audition.setOnClickListener(v -> {
+            if (yt) ytPlayerCommand("ytPause");
             onPlayButton();
             handler.postDelayed(this::refreshFlowPanel, 200);
         });
@@ -9529,8 +9974,8 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         updateFlowPreview();
 
-        EditText post = flowTextInput("投稿文", UtaiteFlow.postText(titleText),
-                true);
+        EditText post = flowTextInput("投稿文",
+                UtaiteFlow.postText(titleText, flow), true);
         post.setTag("flow-post-text");
         LinearLayout.LayoutParams postLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(92));
@@ -9567,6 +10012,17 @@ public class MainActivity extends Activity {
         shareRow.addView(shareAll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
         content.addView(shareRow);
+        if (flow.hasYoutube()) {
+            TextView ytNote = new TextView(this);
+            ytNote.setText("YouTubeの伴奏は書き出しに含まれていません。"
+                    + "伴奏入りにするには、許諾音源ファイルを"
+                    + "伴奏ステップで取り込んでください");
+            ytNote.setTextSize(12);
+            ytNote.setTextColor(theme().muted);
+            ytNote.setMaxLines(2);
+            ytNote.setPadding(0, dp(6), 0, 0);
+            content.addView(ytNote);
+        }
         content.addView(flowGuide(
                 "共有先アプリで投稿文を貼り付けて投稿してください"));
     }

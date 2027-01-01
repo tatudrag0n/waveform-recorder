@@ -89,6 +89,11 @@ public final class ProjectStore {
         public boolean flowCharacterOutline = false;
         public boolean flowLipSyncOn = true;
         public boolean flowSwayOn = true;
+        // YouTubeカラオケ選択（v2.14.0）。旧プロジェクトには無い。
+        public String flowYtVideoId = "";
+        public String flowYtTitle = "";
+        public String flowYtChannel = "";
+        public int flowYtOffsetMs = 0;
         public final List<TrackData> tracks = new ArrayList<>();
 
         /** Timeline length in frames (longest track end), for the library list. */
@@ -240,6 +245,10 @@ public final class ProjectStore {
         field(sb, "flowCharacterOutline", d.flowCharacterOutline, false);
         field(sb, "flowLipSyncOn", d.flowLipSyncOn, false);
         field(sb, "flowSwayOn", d.flowSwayOn, false);
+        field(sb, "flowYtVideoId", d.flowYtVideoId, false);
+        field(sb, "flowYtTitle", d.flowYtTitle, false);
+        field(sb, "flowYtChannel", d.flowYtChannel, false);
+        field(sb, "flowYtOffsetMs", d.flowYtOffsetMs, false);
         sb.append(",\n  \"tracks\": [");
         for (int i = 0; i < d.tracks.size(); i++) {
             TrackData t = d.tracks.get(i);
@@ -407,6 +416,12 @@ public final class ProjectStore {
         d.flowCharacterOutline = bool(m, "flowCharacterOutline", false);
         d.flowLipSyncOn = bool(m, "flowLipSyncOn", true);
         d.flowSwayOn = bool(m, "flowSwayOn", true);
+        String ytId = str(m, "flowYtVideoId", "");
+        d.flowYtVideoId = YoutubeKaraoke.isValidVideoId(ytId) ? ytId : "";
+        d.flowYtTitle = capText(str(m, "flowYtTitle", ""), 300);
+        d.flowYtChannel = capText(str(m, "flowYtChannel", ""), 300);
+        d.flowYtOffsetMs = YoutubeKaraoke.clampOffsetMs(
+                (int) lng(m, "flowYtOffsetMs", 0));
         d.flowSimpleMode = bool(m, "flowSimpleMode", true);
         d.flowPitchStrength = clampDbl(
                 dbl(m, "flowPitchStrength", 0.45), 0, 1);
@@ -488,6 +503,11 @@ public final class ProjectStore {
         if (v instanceof String) return Boolean.parseBoolean((String) v);
         if (v instanceof Number) return ((Number) v).doubleValue() != 0;
         return def;
+    }
+
+    private static String capText(String v, int max) {
+        if (v == null) return "";
+        return v.length() <= max ? v : v.substring(0, max);
     }
 
     private static int clampInt(int v, int lo, int hi) {

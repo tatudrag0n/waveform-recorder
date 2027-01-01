@@ -17,6 +17,7 @@ import {
   drawVideoFrame, loadVideoImages, prepareVideoScene, type VideoImages,
 } from "../app/video";
 import { Key, Slider, Toggle } from "./ui";
+import { YouTubePanel, type YoutubePlayerController } from "./YouTubePanel";
 
 /** 画像ファイルを縮小して data URL 化（立ち絵は透過保持のためPNG、背景はJPEG）。 */
 async function fileToDataUrl(file: File, maxSize: number, keepAlpha: boolean): Promise<string> {
@@ -65,6 +66,12 @@ export interface UtaitePanelProps {
   onSaveThumbnail: () => void;
   onSavePostSet: (postText: string) => void;
   notify: (msg: string) => void;
+  /** YouTubeプレーヤーの録音同期コントローラ登録（App側が録音と連動させる）。 */
+  onRegisterYoutubePlayer: (ctl: YoutubePlayerController | null) => void;
+  /** ずれ補正ステッパー。状態と歌唱クリップへの反映はApp側。 */
+  onYoutubeOffset: (deltaMs: number) => void;
+  /** YouTube動画が最後まで再生された（録音中ならAppが録音を止める）。 */
+  onYoutubeEnded: () => void;
 }
 
 const AUDIO_ACCEPT = "audio/*,.wav,.mp3,.m4a,.flac,.ogg";
@@ -147,11 +154,12 @@ export function UtaitePanel(props: UtaitePanelProps) {
   }, [step, state.videoStyle, state.aspect, state.title, state.bgThemeName,
       state.bgImageDataUrl, state.character.imageDataUrl]);
 
-  const [postText, setPostText] = useState(() => buildPostText(state.title));
+  const [postText, setPostText] = useState(() => buildPostText(state.title, [], state.youtube));
   const postEditedRef = useRef(false);
   useEffect(() => {
-    if (!postEditedRef.current) setPostText(buildPostText(state.title));
-  }, [state.title]);
+    if (!postEditedRef.current) setPostText(buildPostText(state.title, [], state.youtube));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.title, state.youtube?.videoId, state.youtube?.title, state.youtube?.channel]);
 
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [videoTab, setVideoTab] = useState<"style" | "bg" | "character">("style");
@@ -201,6 +209,108 @@ export function UtaitePanel(props: UtaitePanelProps) {
   })();
   const nextReady = (step === "sing" && !!vocal) || (step === "finish" && state.finished) || step === "video";
 
+  /* ---- 歌う画面の部品（YouTube選択時はプレーヤーと横並びにする） ---- */
+  const youtubePanel = (
+    <YouTubePanel
+      selection={state.youtube}
+      onSelect={(sel) => props.onState({ youtube: sel })}
+      onOffsetChange={props.onYoutubeOffset}
+      recording={props.recording}
+      registerController={props.onRegisterYoutubePlayer}
+      onPlaybackEnded={props.onYoutubeEnded}
+      notify={props.notify}
+    />
+  );
+  const accompanimentBlock = accompaniment.length === 0 ? (
+    state.youtube ? (
+      <button className="ghost-row" onClick={pickAccompaniment}>
+        伴奏入りの投稿にするなら、許諾済みの伴奏ファイルを取り込む
+      </button>
+    ) : (
+      <>
+        <button className="drop-zone" onClick={pickAccompaniment}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const file = e.dataTransfer.files[0];
+            if (file) props.onImportAccompaniment(file);
+          }}>
+          <span className="drop-main">♪ 伴奏ファイルを選ぶ</span>
+          <span className="drop-sub">ここにドロップしてもOK（MP3・WAV・M4A）／伴奏なしでも録音できます</span>
+        </button>
+        <div className="btn-row">
+          <Key onClick={props.onLoadDemo}>デモ曲で試してみる（歓喜の歌）</Key>
+        </div>
+      </>
+    )
+  ) : (
+    <div className="ok-row">
+      <span className="ok-text">✓ 伴奏：{accompaniment.map((t) => t.name).join(" / ")}（{fmtTime(props.duration)}）</span>
+      <Key small onClick={pickAccompaniment}>入れ替える</Key>
+    </div>
+  );
+  const recordBlock = (
+    <>
+      <div className="record-card">
+        <button
+          className={`record-btn ${props.recording ? "on" : ""}`}
+          onClick={props.onToggleRecord} disabled={dis && !props.recording}>
+          {props.countBeat > 0
+            ? `カウント中… ${props.countBeat}`
+            : props.recording ? "■ 止める" : "● 録音する"}
+        </button>
+        {(vocal || accompaniment.length > 0) && !props.recording && (
+          <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 止める" : "▶ 聴く"}</Key>
+        )}
+      </div>
+      <p className="hint">
+        {props.recording
+          ? "録音中です。歌い終わったら「止める」を押してください"
+          : vocal
+            ? "✓ 録音できました。もう一度押すと録り直せます"
+            : state.youtube
+              ? "押すとカウントのあと、動画が頭から流れます。ヘッドホン推奨。録音されるのは歌声だけです"
+              : "押すとカウントのあと伴奏が流れます。ヘッドホン推奨。マイクの許可を求められたら「許可」を押してください"}
+      </p>
+    </>
+  );
+  const titleLyricsBlock = (
+    <>
+      <label className="field-row">
+        <span>曲名</span>
+        <input className="full" value={state.title} placeholder="例：夜に駆ける（あとでもOK）"
+          aria-label="曲名"
+          onChange={(e) => props.onState({ title: e.target.value })} />
+      </label>
+      {detail || lyricsOpen || state.youtube ? (
+        <label className="field-col">
+          <span>歌詞（字幕になります・任意）</span>
+          <textarea className="lyrics-box" value={state.lyrics}
+            placeholder={"1行に1フレーズで歌詞を貼ってください\n字幕のタイミングは歌唱から自動で合わせます"}
+            aria-label="歌詞"
+            onChange={(e) => props.onState({ lyrics: e.target.value })} />
+        </label>
+      ) : (
+        <button className="ghost-row" onClick={() => setLyricsOpen(true)}>
+          {lyricLines > 0
+            ? `歌詞：${lyricLines}行（字幕になります）　開く`
+            : "＋ 歌詞を貼る（字幕になります・任意）"}
+        </button>
+      )}
+      {detail && vocal && vocal.takes.length > 0 && (
+        <div className="take-list">
+          <span className="field-label">録り直したテイク（{vocal.takes.length}）</span>
+          {vocal.takes.map((t) => (
+            <div className="take-row" key={t.id}>
+              <span className="nm">{t.name}（{fmtTime(t.channels[0].length / t.sampleRate)}）</span>
+              <Key small onClick={() => props.onAdoptTake(vocal.id, t.id)}>このテイクを使う</Key>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   const styleGrid = (
     <div className="style-grid" role="radiogroup" aria-label="動画スタイル">
       {VIDEO_STYLES.map((s) => (
@@ -226,6 +336,7 @@ export function UtaitePanel(props: UtaitePanelProps) {
               {i > 0 && <span className="utaite-step-arrow">→</span>}
               <button
                 className={`utaite-step ${step === s ? "current" : ""} ${done[s] ? "done" : ""}`}
+                disabled={props.recording}
                 onClick={() => setStep(s)}
                 aria-current={step === s ? "step" : undefined}
               >
@@ -256,89 +367,27 @@ export function UtaitePanel(props: UtaitePanelProps) {
 
       <div className={`utaite-body ${isPreviewStep ? "step-video" : ""}`}>
         <div className="utaite-main">
-          {step === "sing" && (
+          {step === "sing" && (state.youtube ? (
+            <div className="sing-yt">
+              <div className="sing-yt-left">
+                <h2 className="utaite-heading">YouTubeに合わせて歌おう</h2>
+                {youtubePanel}
+              </div>
+              <div className="sing-yt-right">
+                {recordBlock}
+                {titleLyricsBlock}
+                {accompanimentBlock}
+              </div>
+            </div>
+          ) : (
             <div className="utaite-column">
               <h2 className="utaite-heading">伴奏を入れて、歌おう</h2>
-
-              {accompaniment.length === 0 ? (
-                <>
-                  <button className="drop-zone" onClick={pickAccompaniment}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const file = e.dataTransfer.files[0];
-                      if (file) props.onImportAccompaniment(file);
-                    }}>
-                    <span className="drop-main">♪ 伴奏を選ぶ</span>
-                    <span className="drop-sub">ここにドロップしてもOK（MP3・WAV・M4A）／伴奏なしでも録音できます</span>
-                  </button>
-                  <div className="btn-row">
-                    <Key onClick={props.onLoadDemo}>デモ曲で試してみる（歓喜の歌）</Key>
-                  </div>
-                </>
-              ) : (
-                <div className="ok-row">
-                  <span className="ok-text">✓ 伴奏：{accompaniment.map((t) => t.name).join(" / ")}（{fmtTime(props.duration)}）</span>
-                  <Key small onClick={pickAccompaniment}>入れ替える</Key>
-                </div>
-              )}
-
-              <div className="record-card">
-                <button
-                  className={`record-btn ${props.recording ? "on" : ""}`}
-                  onClick={props.onToggleRecord} disabled={dis && !props.recording}>
-                  {props.countBeat > 0
-                    ? `カウント中… ${props.countBeat}`
-                    : props.recording ? "■ 止める" : "● 録音する"}
-                </button>
-                {(vocal || accompaniment.length > 0) && (
-                  <Key onClick={props.onTogglePlay}>{props.playing ? "⏸ 止める" : "▶ 聴く"}</Key>
-                )}
-              </div>
-              <p className="hint">
-                {props.recording
-                  ? "録音中です。歌い終わったら「止める」を押してください"
-                  : vocal
-                    ? "✓ 録音できました。もう一度押すと録り直せます"
-                    : "押すとカウントのあと伴奏が流れます。ヘッドホン推奨。マイクの許可を求められたら「許可」を押してください"}
-              </p>
-
-              <label className="field-row">
-                <span>曲名</span>
-                <input className="full" value={state.title} placeholder="例：夜に駆ける（あとでもOK）"
-                  aria-label="曲名"
-                  onChange={(e) => props.onState({ title: e.target.value })} />
-              </label>
-
-              {detail || lyricsOpen ? (
-                <label className="field-col">
-                  <span>歌詞（字幕になります・任意）</span>
-                  <textarea className="lyrics-box" value={state.lyrics}
-                    placeholder={"1行に1フレーズで歌詞を貼ってください\n字幕のタイミングは歌唱から自動で合わせます"}
-                    aria-label="歌詞"
-                    onChange={(e) => props.onState({ lyrics: e.target.value })} />
-                </label>
-              ) : (
-                <button className="ghost-row" onClick={() => setLyricsOpen(true)}>
-                  {lyricLines > 0
-                    ? `歌詞：${lyricLines}行（字幕になります）　開く`
-                    : "＋ 歌詞を貼る（字幕になります・任意）"}
-                </button>
-              )}
-
-              {detail && vocal && vocal.takes.length > 0 && (
-                <div className="take-list">
-                  <span className="field-label">録り直したテイク（{vocal.takes.length}）</span>
-                  {vocal.takes.map((t) => (
-                    <div className="take-row" key={t.id}>
-                      <span className="nm">{t.name}（{fmtTime(t.channels[0].length / t.sampleRate)}）</span>
-                      <Key small onClick={() => props.onAdoptTake(vocal.id, t.id)}>このテイクを使う</Key>
-                    </div>
-                  ))}
-                </div>
-              )}
+              {accompanimentBlock}
+              {youtubePanel}
+              {recordBlock}
+              {titleLyricsBlock}
             </div>
-          )}
+          ))}
 
           {step === "finish" && (
             <div className="utaite-column">
@@ -551,6 +600,15 @@ export function UtaitePanel(props: UtaitePanelProps) {
                   <Key onClick={() => setStep("sing")}>歌う画面へ戻る</Key>
                 </div>
               )}
+              {state.youtube && accompaniment.length === 0 && (
+                <div className="warn-card">
+                  <p>
+                    YouTubeの伴奏は含まれていません。保存されるのは歌声だけの動画です。
+                    伴奏入りの投稿には、許諾済みの伴奏ファイルを取り込んでください。
+                  </p>
+                  <Key onClick={() => setStep("sing")}>歌う画面で伴奏ファイルを取り込む</Key>
+                </div>
+              )}
               <button className="big-primary" disabled={dis}
                 onClick={() => props.onSavePostSet(postText)}>
                 投稿セットを保存
@@ -575,7 +633,7 @@ export function UtaitePanel(props: UtaitePanelProps) {
                   <>
                     <Key disabled={dis} onClick={props.onSaveThumbnail}>サムネイルだけ保存</Key>
                     <Key disabled={dis} onClick={props.onExportVideo}>動画だけ保存</Key>
-                    <Key onClick={() => { postEditedRef.current = false; setPostText(buildPostText(state.title)); }}>
+                    <Key onClick={() => { postEditedRef.current = false; setPostText(buildPostText(state.title, [], state.youtube)); }}>
                       雛形に戻す
                     </Key>
                   </>
@@ -622,9 +680,9 @@ export function UtaitePanel(props: UtaitePanelProps) {
       </div>
 
       <footer className="utaite-foot">
-        <Key disabled={stepIndex === 0} onClick={() => setStep(screens[stepIndex - 1].step)}>← 戻る</Key>
+        <Key disabled={stepIndex === 0 || props.recording} onClick={() => setStep(screens[stepIndex - 1].step)}>← 戻る</Key>
         <span className="status-line" role="status">{props.busy ?? (alert ? "" : props.status)}</span>
-        <Key variant="primary" className={nextReady ? "ready" : ""} disabled={dis && step !== "post"}
+        <Key variant="primary" className={nextReady ? "ready" : ""} disabled={(dis && step !== "post") || props.recording}
           onClick={goNext}>
           {nextLabel}
         </Key>
