@@ -317,10 +317,11 @@ html[data-dark="1"] .utaite-preview-wrap { background: color-mix(in srgb, var(--
 .field-col.grow { flex: 1; min-height: 0; }
 .utaite-screen input.full { flex: 1; min-height: 50px; padding: 10px 14px; font-size: 16.5px; font-weight: 600;
   border-radius: 3px; border: 1px solid rgba(0,0,0,.4); background: var(--key); color: var(--key-text); }
-.lyrics-box { width: 100%; min-height: 128px; resize: none; padding: 12px 14px; border-radius: 3px;
+.lyrics-box { width: 100%; height: clamp(240px, 40vh, 460px); min-height: 200px;
+  overflow-y: auto; resize: vertical; padding: 12px 14px; border-radius: 3px;
   border: 1px solid rgba(0,0,0,.4); background: var(--key); color: var(--key-text);
   font: inherit; font-size: 16px; line-height: 1.65; user-select: text; }
-.lyrics-box.post-box { flex: 1; min-height: 110px; }
+.lyrics-box.post-box { flex: 1; height: auto; min-height: 180px; }
 .take-list { display: flex; flex-direction: column; gap: 4px; }
 .utaite-screen .take-row { min-height: 50px; font-size: 15px; padding: 4px 0; }
 
@@ -328,7 +329,7 @@ html[data-dark="1"] .utaite-preview-wrap { background: color-mix(in srgb, var(--
 .sing-yt { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(320px, 1fr);
   gap: 14px; align-items: start; width: min(1120px, 100%); margin: 0 auto; }
 .sing-yt-left, .sing-yt-right { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.sing-yt-right .lyrics-box { min-height: 96px; }
+.sing-yt-right .lyrics-box { height: clamp(220px, 42vh, 480px); min-height: 200px; }
 .yt-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
   border: 1px solid rgba(0,0,0,.28); border-radius: 4px;
   background: color-mix(in srgb, var(--chassis) 92%, white); }
@@ -386,7 +387,7 @@ html[data-dark="1"] .utaite-preview-wrap { background: color-mix(in srgb, var(--
   border: 2.5px solid rgba(0,0,0,.3); border-radius: 4px; background: color-mix(in srgb, var(--chassis) 92%, white);
   font: inherit; font-size: 14px; font-weight: 800; color: var(--text); cursor: pointer; }
 .style-card:hover { border-color: color-mix(in srgb, var(--accent) 65%, transparent); }
-.style-card canvas { width: auto; max-width: 100%; height: auto; max-height: 156px; border-radius: 2px; background: #141417; display: block; }
+.style-card canvas { width: auto; max-width: 100%; height: auto; max-height: 112px; border-radius: 2px; background: #141417; display: block; }
 .style-card.sel { border-color: var(--accent); box-shadow: 0 0 0 1.5px var(--accent), 0 4px 10px rgba(0,0,0,.25); }
 .style-card span { white-space: nowrap; line-height: 1.3; }
 .aspect-row { display: flex; gap: 6px; }
@@ -472,3 +473,15 @@ html[data-metal] .yt-card, html[data-metal] .ok-row {
 .group-collapsed > summary::after { content: " ＋開く"; letter-spacing: 0; }
 .group-collapsed[open] > summary { margin-bottom: 6px; }
 .group-collapsed[open] > summary::after { content: " －閉じる"; }
+
+/* 背景透過パネル（処理前後の見比べ） */
+.cutout-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border: 1px solid rgba(0,0,0,.28); border-radius: 4px;
+  background: color-mix(in srgb, var(--chassis) 92%, white); }
+.cutout-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.cutout-compare figure { margin: 0; display: flex; flex-direction: column; gap: 5px; }
+.cutout-compare figcaption { font-size: 13.5px; font-weight: 800; text-align: center; }
+.checker { display: flex; align-items: center; justify-content: center; min-height: 150px;
+  border: 1px solid rgba(0,0,0,.35); border-radius: 3px; overflow: hidden;
+  background: repeating-conic-gradient(#C9C9CF 0% 25%, #F2F2F4 0% 50%) 0 0 / 18px 18px; }
+.checker img { max-width: 100%; max-height: 220px; display: block; }

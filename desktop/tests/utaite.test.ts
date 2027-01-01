@@ -153,9 +153,31 @@ describe("立ち絵・スタイル設定", () => {
     expect(merged.character.mask).toBe("none");
     expect(normalizeUtaite(undefined, "既定名").title).toBe("既定名");
   });
-  it("スタイルは6種そろっている", () => {
+  it("スタイルは8種そろっている", () => {
     expect(VIDEO_STYLES.map((s) => s.id)).toEqual(
-      ["character", "waveform", "tracks", "karaoke", "lyrics", "jacket"]);
+      ["character", "waveform", "tracks", "karaoke", "lyrics", "jacket",
+        "full-lyrics", "text-pv"]);
+  });
+  it("立ち絵のオフセットとスケールは保存・復元で範囲内に収まる", () => {
+    const s = normalizeUtaite({
+      videoStyle: "text-pv",
+      character: { scale: 1.5, offsetX: 0.2, offsetY: -0.1 } as never,
+    });
+    expect(s.videoStyle).toBe("text-pv");
+    expect(s.character.scale).toBe(1.5);
+    expect(s.character.offsetX).toBe(0.2);
+    expect(s.character.offsetY).toBe(-0.1);
+    expect(s.character.originalImageDataUrl).toBeNull();
+    const clamped = normalizeUtaite({
+      videoStyle: "unknown" as never,
+      character: { scale: 99, offsetX: 5, offsetY: Number.NaN } as never,
+    });
+    expect(clamped.videoStyle).toBe("character");
+    expect(clamped.character.scale).toBeLessThanOrEqual(1.8);
+    expect(clamped.character.offsetX).toBeLessThanOrEqual(0.75);
+    expect(clamped.character.offsetY).toBe(0);
+    // 旧保存（オフセット無し）は0で補完される
+    expect(normalizeUtaite({ character: { scale: 0.5 } as never }).character.offsetX).toBe(0);
   });
   it("口パク判定は音量しきい値で切り替わる", () => {
     expect(mouthStateForLevel(0)).toBe("closed");

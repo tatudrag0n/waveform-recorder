@@ -42,10 +42,13 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.text.method.ScrollingMovementMethod;
+import android.view.inputmethod.InputMethodManager;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -214,6 +217,10 @@ public class MainActivity extends Activity {
     private Mixer.Track flowBlobsTrack;
     private Bitmap flowBgBitmap;
     private Bitmap flowCharacterBitmap;
+    // 背景透過 (v2.15.1): 透過前の元画像と、比較表示の状態。
+    private Bitmap flowCharacterOriginal;
+    private boolean characterBgRemoved;
+    private boolean characterShowOriginal;
     private final List<Bitmap> flowMouthBitmaps = new ArrayList<>();
     private boolean flowImagesDirty = false;
     private Uri lastThumbnailUri = null;
@@ -251,6 +258,9 @@ public class MainActivity extends Activity {
     private String lyricsSearchMessage = "";
     private boolean lyricsSearching = false;
     private List<Lrclib.Record> lyricsCandidates = new ArrayList<>();
+    // 長文編集 (v2.15.1): 0なし 1歌詞 2投稿文。全画面で編集する。
+    private int textEditorKind = 0;
+    private String flowPostDraft = null;
     // Trim mode: pending fractions while handles are being dragged.
     private boolean trimMode = false;
     private int trimBackupStart = 0;
@@ -490,6 +500,12 @@ public class MainActivity extends Activity {
             exitEditMode();
             return;
         }
+        if (textEditorKind != 0 && !transcribeOpen
+                && !lyricsSearchOpen) {
+            textEditorKind = 0;
+            refreshFlowPanel();
+            return;
+        }
         if (transcribeOpen) {
             transcribeOpen = false;
             refreshFlowPanel();
@@ -687,6 +703,9 @@ public class MainActivity extends Activity {
         addRow.setPadding(0, dp(6), 0, 0);
         importButton = secondaryButton("＋ トラック追加");
         importButton.setTextSize(14);
+        importButton.setSingleLine(true);
+        importButton.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         importButton.setContentDescription("トラックを追加。録音または取り込み");
         importButton.setOnClickListener(v -> {
             String[] items = {"録音する", "音声を取り込む（伴奏など）"};
@@ -824,7 +843,7 @@ public class MainActivity extends Activity {
                 "⊘はこの端末にエンコーダがなく書き出せません");
         formatReason.setPadding(dp(84), 0, 0, 0);
         exportPanelLayout.addView(formatReason, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
         LinearLayout extraExportRow = new LinearLayout(this);
         extraExportRow.setOrientation(LinearLayout.HORIZONTAL);
         Button stemsButton = secondaryButton("トラック別");
@@ -2500,6 +2519,11 @@ public class MainActivity extends Activity {
                 top = bars.top;
                 right = bars.right;
                 bottom = bars.bottom;
+                // キーボード表示時はIMEの高さ分だけ下を空け、
+                // 主操作（完了・次へ）が隠れないようにする。
+                int ime = insets.getInsets(
+                        WindowInsets.Type.ime()).bottom;
+                bottom = Math.max(bottom, ime);
             } else {
                 left = insets.getSystemWindowInsetLeft();
                 top = insets.getSystemWindowInsetTop();
@@ -2584,6 +2608,7 @@ public class MainActivity extends Activity {
         destroyYtSearchWebView();
         transcribeOpen = false;
         lyricsSearchOpen = false;
+        textEditorKind = 0;
         openPanel = "";
         overlayPage.animate().cancel();
         overlayPage.setTranslationY(0f);
@@ -2828,7 +2853,7 @@ public class MainActivity extends Activity {
     private TextView reasonLabel(String text) {
         TextView label = new TextView(this);
         label.setText(text);
-        label.setTextSize(11);
+        label.setTextSize(13);
         label.setTextColor(theme().muted);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2844,7 +2869,8 @@ public class MainActivity extends Activity {
         radio.setTextColor(buttonTextColors(theme().text));
         styleRadio(radio);
         radio.setEnabled(enabled);
-        radio.setPadding(dp(2), dp(4), dp(8), dp(4));
+        radio.setPadding(dp(2), dp(12), dp(8), dp(12));
+        radio.setMinimumHeight(dp(48));
         markCheckedRadio(radio);
         return radio;
     }
@@ -2867,7 +2893,8 @@ public class MainActivity extends Activity {
         radio.setSingleLine(true);
         radio.setTextColor(buttonTextColors(theme().text));
         styleRadio(radio);
-        radio.setPadding(dp(2), dp(4), dp(8), dp(4));
+        radio.setPadding(dp(2), dp(12), dp(8), dp(12));
+        radio.setMinimumHeight(dp(48));
         markCheckedRadio(radio);
         return radio;
     }
@@ -3133,7 +3160,10 @@ public class MainActivity extends Activity {
         trackListLayout.addView(sectionLabel("最近のプロジェクト"));
         if (recent.isEmpty()) {
             TextView none = new TextView(this);
-            none.setText("保存済みプロジェクトなし");
+            none.setText("保存済みプロジェクトなし\n"
+                    + "「歌ってみたを作る」か、下のRECで録音を"
+                    + "始められます");
+            none.setLineSpacing(0f, 1.4f);
             none.setTextSize(13);
             none.setTextColor(t.muted);
             none.setSingleLine(true);
@@ -4176,7 +4206,19 @@ public class MainActivity extends Activity {
             startRecording();
         } else if (requestCode == REQ_RECORD) {
             ytSyncArmed = false;
-            toast("マイク権限が必要です");
+            new AlertDialog.Builder(this)
+                    .setTitle("マイク権限が必要です")
+                    .setMessage("歌声を録音するにはマイクの許可が"
+                            + "必要です。設定で許可してから、"
+                            + "もう一度録音を押してください。")
+                    .setPositiveButton("設定を開く", (d, w) -> {
+                        Intent intent = new Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                    })
+                    .setNegativeButton("キャンセル", null)
+                    .show();
         } else if (requestCode == REQ_NOTIFICATIONS) {
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
@@ -4294,7 +4336,10 @@ public class MainActivity extends Activity {
                         maybePostLiveUpdate();
                     } else if (read < 0) {
                         handler.post(() -> {
-                            toast("録音エラーが発生しました");
+                            setStatusText("録音エラー。ここまでの録音は"
+                                    + "残しました。マイクを確認して"
+                                    + "もう一度録音してください");
+                            toast("録音エラー。ここまでの録音は残しました");
                             stopRecordingInternal(true);
                         });
                         break;
@@ -4302,7 +4347,10 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception e) {
                 handler.post(() -> {
-                    toast("録音エラー: " + e.getMessage());
+                    setStatusText("録音エラー。ここまでの録音は"
+                            + "残しました。マイクを確認して"
+                            + "もう一度録音してください");
+                    toast("録音エラー。ここまでの録音は残しました");
                     stopRecordingInternal(true);
                 });
             }
@@ -5320,6 +5368,8 @@ public class MainActivity extends Activity {
         CheckBox box = new CheckBox(this);
         box.setText(label);
         box.setChecked(initial);
+        box.setMinimumHeight(dp(52));
+        box.setPadding(dp(4), dp(12), dp(4), dp(12));
         styleToggle(box);
         box.setOnCheckedChangeListener((b, checked) -> toggle.onToggle(checked));
         return box;
@@ -5421,6 +5471,8 @@ public class MainActivity extends Activity {
         d.flowCharacterMask = flow.characterMask;
         d.flowCharacterPosition = flow.characterPosition;
         d.flowCharacterScale = flow.characterScale;
+        d.flowCharacterOffsetX = flow.characterOffsetX;
+        d.flowCharacterOffsetY = flow.characterOffsetY;
         d.flowCharacterShadow = flow.characterShadow;
         d.flowCharacterOutline = flow.characterOutline;
         d.flowLipSyncOn = flow.lipSyncOn;
@@ -5571,8 +5623,11 @@ public class MainActivity extends Activity {
                     updateProjectLabel();
                     rebuildLibrary();
                 } else {
-                    setStatusText("保存に失敗しました");
-                    toast("保存失敗: " + err);
+                    setStatusText("保存に失敗しました。空き容量を"
+                            + "確認して、プロジェクトから"
+                            + "「今すぐ保存」を押してください");
+                    toast("保存に失敗しました。空き容量を確認して"
+                            + "再試行してください");
                 }
                 if (callback != null) callback.onSaved(saved);
             });
@@ -5697,6 +5752,8 @@ public class MainActivity extends Activity {
         flow.characterMask = fresh.characterMask;
         flow.characterPosition = fresh.characterPosition;
         flow.characterScale = fresh.characterScale;
+        flow.characterOffsetX = fresh.characterOffsetX;
+        flow.characterOffsetY = fresh.characterOffsetY;
         flow.characterShadow = fresh.characterShadow;
         flow.characterOutline = fresh.characterOutline;
         flow.lipSyncOn = fresh.lipSyncOn;
@@ -5741,6 +5798,8 @@ public class MainActivity extends Activity {
         flow.characterPosition = data.flowCharacterPosition == null
                 ? "center" : data.flowCharacterPosition;
         flow.characterScale = data.flowCharacterScale;
+        flow.characterOffsetX = data.flowCharacterOffsetX;
+        flow.characterOffsetY = data.flowCharacterOffsetY;
         flow.characterShadow = data.flowCharacterShadow;
         flow.characterOutline = data.flowCharacterOutline;
         flow.lipSyncOn = data.flowLipSyncOn;
@@ -5932,7 +5991,6 @@ public class MainActivity extends Activity {
                             }
                         });
                     }, "project-rename").start()));
-            row.addView(rename, weightedLp48(dp(8)));
             Button duplicate = smallButton("複製");
             duplicate.setOnClickListener(v -> new Thread(() -> {
                 ProjectStore.ProjectData copy;
@@ -5946,11 +6004,27 @@ public class MainActivity extends Activity {
                     rebuildLibrary();
                 });
             }, "project-duplicate").start());
-            row.addView(duplicate, weightedLp48(dp(8)));
             Button delete = smallButton("削除");
             delete.setOnClickListener(v -> onDeleteProject(info));
-            row.addView(delete, weightedLp48(dp(8)));
+            Button more = smallButton("その他");
+            more.setContentDescription(info.data.name
+                    + "の名前変更・複製・削除");
+            more.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle(info.data.name)
+                    .setItems(new String[]{"名前変更", "複製", "削除"},
+                            (d, which) -> {
+                                if (which == 0) rename.performClick();
+                                else if (which == 1) duplicate.performClick();
+                                else delete.performClick();
+                            })
+                    .setNegativeButton("キャンセル", null)
+                    .show());
+            row.addView(more, weightedLp48(dp(8)));
             card.addView(row);
+            card.setClickable(true);
+            card.setOnClickListener(v -> {
+                if (!isCurrent) onOpenProject(id);
+            });
             libraryLayout.addView(card, cardLp);
         }
     }
@@ -8675,6 +8749,7 @@ public class MainActivity extends Activity {
         lyricsSearchOpen = false;
         ytSearchOpen = false;
         transcribeOpen = false;
+        textEditorKind = 0;
         openPanel = "flow";
         showOverlay("歌ってみたを作る", buildFlowPanel());
         if (flow.step >= 3) ensureFlowBlobsAsync();
@@ -8683,7 +8758,10 @@ public class MainActivity extends Activity {
     private void refreshFlowPanel() {
         if (!flowOpen) return;
         openPanel = "flow";
-        showOverlay(transcribeOpen ? "歌声から文字起こし"
+        showOverlay(textEditorKind == 1 && !transcribeOpen
+                        && !lyricsSearchOpen ? "歌詞を編集"
+                : textEditorKind == 2 ? "投稿文を編集"
+                : transcribeOpen ? "歌声から文字起こし"
                 : ytSearchOpen ? "YouTubeで探す"
                 : lyricsSearchOpen ? "歌詞を探す"
                 : flowCharacterMode ? "立ち絵・背景の設定"
@@ -8768,6 +8846,13 @@ public class MainActivity extends Activity {
             input.setGravity(Gravity.TOP | Gravity.START);
             input.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            // 長文は欄の中でスクロールする。画面全体は固定のまま。
+            input.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+            input.setLineSpacing(0f, 1.25f);
+            input.setOnTouchListener((v, event) -> {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+                return false;
+            });
         } else {
             input.setSingleLine(true);
             input.setInputType(InputType.TYPE_CLASS_TEXT);
@@ -8776,8 +8861,10 @@ public class MainActivity extends Activity {
     }
 
     private View buildFlowPanel() {
-        updateFlowChrome(flowCharacterMode || flow.step >= 3
-                || (flow.step == 1 && flow.hasYoutube()));
+        // フロー中は上部バーとトランスポートを隠す。下部に同じ
+        // 録音・再生・パネルキーが重複して残り、歌詞欄などの
+        // 高さを圧迫していたため（v2.15.1）。
+        updateFlowChrome(true);
         if (flow.step != 1 && !recording && ytWebView != null) {
             ytPlayerCommand("ytPause");
         }
@@ -8829,6 +8916,26 @@ public class MainActivity extends Activity {
             });
             nav.addView(back, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+            panel.addView(nav);
+            return panel;
+        }
+
+        if (textEditorKind != 0) {
+            panel.addView(buildTextEditorPage(),
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            LinearLayout nav = flowRow();
+            Button done = primaryButton("完了");
+            done.setTextSize(16);
+            done.setSingleLine(true);
+            done.setContentDescription("編集を終えて元の画面へ戻る");
+            done.setOnClickListener(v -> {
+                textEditorKind = 0;
+                markDirty();
+                refreshFlowPanel();
+            });
+            nav.addView(done, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
             panel.addView(nav);
             return panel;
         }
@@ -8910,6 +9017,13 @@ public class MainActivity extends Activity {
         }
         panel.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        String nextGuide = flowNextGuide();
+        if (!nextGuide.isEmpty()) {
+            TextView guide = flowGuide(nextGuide);
+            guide.setTextColor(theme().text);
+            guide.setTypeface(Typeface.DEFAULT_BOLD);
+            panel.addView(guide);
+        }
 
         LinearLayout nav = flowRow();
         Button back = secondaryButton(flow.step == 0 ? "閉じる" : "戻る");
@@ -8926,7 +9040,9 @@ public class MainActivity extends Activity {
             }
         });
         nav.addView(back, flowWeightLp(56, true));
-        Button next = primaryButton(flow.step == 4 ? "完了" : "次へ");
+        Button next = flowNextReady()
+                ? primaryButton(flow.step == 4 ? "完了" : "次へ")
+                : secondaryButton(flow.step == 4 ? "完了" : "次へ");
         next.setTextSize(16);
         next.setSingleLine(true);
         next.setEnabled(!flowFinishing);
@@ -8971,6 +9087,43 @@ public class MainActivity extends Activity {
         nav.addView(next, flowWeightLp(56, false));
         panel.addView(nav);
         return panel;
+    }
+
+    /** 次へ進める条件。進めない理由を画面に書くため（v2.15.1）。 */
+    private boolean flowNextReady() {
+        switch (flow.step) {
+            case 0:
+                return flowAccompanimentTrack() != null
+                        || flowVocalTrack() != null
+                        || flow.hasYoutube();
+            case 1:
+            case 2:
+                return flowVocalTrack() != null && !recording;
+            default:
+                return true;
+        }
+    }
+
+    private String flowNextGuide() {
+        if (flowFinishing) return "仕上げ中です。終わるまで待ってください";
+        switch (flow.step) {
+            case 0:
+                return flowNextReady()
+                        ? "伴奏が選ばれています。「次へ」で歌う画面へ"
+                        : "伴奏ファイルかYouTubeを選ぶと「次へ」が使えます";
+            case 1:
+            case 2:
+                if (recording) return "録音中です。止めると「次へ」が使えます";
+                return flowVocalTrack() != null
+                        ? "歌唱があります。「次へ」で仕上げて動画へ"
+                        : "録音するか歌唱ファイルを取り込むと「次へ」が使えます";
+            case 3:
+                return lastVideoUri == null
+                        ? "動画を書き出すと投稿に進めます"
+                        : "動画があります。「次へ」で投稿へ";
+            default:
+                return "";
+        }
     }
 
     private boolean flowStepDone(int step) {
@@ -9040,6 +9193,124 @@ public class MainActivity extends Activity {
             return "歌声からの文字起こし（下書き）" + timing;
         }
         return "";
+    }
+
+
+    /** 歌詞の行数（空行を除く）。 */
+    private int lyricsLineCount() {
+        return UtaiteFlow.parseLyricTexts(flow.lyrics).size();
+    }
+
+    /**
+     * 歌詞ブロック: ラベル行（行数＋大きく編集）＋取得ボタン＋
+     * スクロールできるプレビュー。プレビューは残り高さいっぱいに
+     * 広がり、タップで全画面編集へ展開する（v2.15.1）。
+     * 以前は固定要素に押されて1行分しか残らなかった。
+     */
+    private void addLyricsBlock(LinearLayout content, String label,
+                                int minHeightDp) {
+        LinearLayout head = flowRow();
+        TextView title = sectionLabel(label);
+        int lines = lyricsLineCount();
+        if (lines > 0) title.setText(label + "　" + lines + "行");
+        head.addView(title, flowWeightLp(48, true));
+        Button expand = secondaryButton("大きく編集");
+        expand.setTextSize(13);
+        expand.setSingleLine(true);
+        expand.setContentDescription("歌詞を全画面で編集する");
+        expand.setOnClickListener(v -> {
+            textEditorKind = 1;
+            refreshFlowPanel();
+        });
+        LinearLayout.LayoutParams expandLp =
+                new LinearLayout.LayoutParams(dp(118), dp(48));
+        expandLp.leftMargin = dp(6);
+        head.addView(expand, expandLp);
+        content.addView(head);
+        content.addView(lyricsActionRow());
+        String source = lyricsSourceLabel();
+        if (!source.isEmpty()) content.addView(flowGuide(source));
+        TextView preview = new TextView(this);
+        preview.setTag("lyrics-preview");
+        boolean empty = flow.lyrics.trim().isEmpty();
+        preview.setText(empty
+                ? "歌詞をここに入れます。タップすると大きく編集できます"
+                        + "（1行が1字幕）"
+                : flow.lyrics);
+        preview.setTextSize(15);
+        preview.setLineSpacing(0f, 1.3f);
+        preview.setTextColor(empty ? theme().muted : theme().text);
+        preview.setBackground(inputBg());
+        preview.setPadding(dp(14), dp(12), dp(14), dp(12));
+        preview.setGravity(Gravity.TOP | Gravity.START);
+        preview.setMovementMethod(new ScrollingMovementMethod());
+        preview.setContentDescription("歌詞プレビュー。タップで大きく編集");
+        preview.setOnClickListener(v -> {
+            textEditorKind = 1;
+            refreshFlowPanel();
+        });
+        preview.setMinHeight(dp(minHeightDp));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lp.topMargin = dp(6);
+        content.addView(preview, lp);
+    }
+
+    /**
+     * 長文の全画面編集（歌詞／投稿文）。欄が画面の大半を占め、
+     * 内部スクロールで全体を確認できる。キーボード表示時は
+     * adjustResize で欄が縮み、入力行は隠れない。
+     */
+    private View buildTextEditorPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        boolean lyrics = textEditorKind == 1;
+        if (lyrics) {
+            int lines = lyricsLineCount();
+            page.addView(flowGuide(lines > 0
+                    ? lines + "行。1行が1字幕になります"
+                    : "1行が1字幕になります。貼り付けでも入れられます"));
+            page.addView(lyricsActionRow());
+            String source = lyricsSourceLabel();
+            if (!source.isEmpty()) page.addView(flowGuide(source));
+        } else {
+            page.addView(flowGuide("投稿先に貼る文です"));
+            if (flowPostDraft == null) {
+                flowPostDraft = UtaiteFlow.postText(titleText, flow);
+            }
+        }
+        EditText editor = flowTextInput(
+                lyrics ? "歌詞をここに貼り付け（1行が1字幕）" : "投稿文",
+                lyrics ? flow.lyrics : flowPostDraft, true);
+        editor.setTag(lyrics ? "lyrics-editor" : "post-editor");
+        editor.setTextSize(16);
+        editor.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s,
+                                                    int a, int b,
+                                                    int c) {}
+            @Override public void onTextChanged(CharSequence s, int a,
+                                                int b, int c) {
+                if (lyrics) flow.lyrics = s.toString();
+                else flowPostDraft = s.toString();
+                if (!loadingProject) markDirty();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lp.topMargin = dp(8);
+        page.addView(editor, lp);
+        editor.post(() -> {
+            editor.requestFocus();
+            editor.setSelection(editor.getText().length());
+            InputMethodManager imm = (InputMethodManager)
+                    getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(editor,
+                        InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+        return page;
     }
 
     /** [歌詞を探す][貼り付け][文字起こし] の行。 */
@@ -9176,6 +9447,19 @@ public class MainActivity extends Activity {
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(6), 0, dp(6));
+        if (lyricsCandidates.isEmpty() && !lyricsSearching) {
+            TextView empty = new TextView(this);
+            empty.setText("曲名を入れて「検索」を押すと候補が出ます。\n"
+                    + "同期歌詞ありの候補は字幕タイミング付きで"
+                    + "取り込めます。\n見つからない曲は、下の"
+                    + "「貼り付け」か「歌詞検索ページを開く」を"
+                    + "使ってください。");
+            empty.setTextSize(14);
+            empty.setLineSpacing(0f, 1.4f);
+            empty.setTextColor(t.muted);
+            empty.setPadding(dp(4), dp(16), dp(4), dp(16));
+            list.addView(empty);
+        }
         for (Lrclib.Record record : lyricsCandidates) {
             list.addView(lyricsCandidateRow(record));
         }
@@ -9592,27 +9876,7 @@ public class MainActivity extends Activity {
                             / (double) SAMPLE_RATE) + "）"));
         }
 
-        {
-            content.addView(sectionLabel("歌詞（字幕になります・任意）"));
-            content.addView(lyricsActionRow());
-            String source = lyricsSourceLabel();
-            if (!source.isEmpty()) content.addView(flowGuide(source));
-            EditText lyrics = flowTextInput(
-                    "歌詞をここに貼り付け（1行が1字幕）", flow.lyrics, true);
-            lyrics.addTextChangedListener(new TextWatcher() {
-                @Override public void beforeTextChanged(CharSequence s,
-                                                        int a, int b,
-                                                        int c) {}
-                @Override public void onTextChanged(CharSequence s, int a,
-                                                    int b, int c) {
-                    flow.lyrics = s.toString();
-                    if (!loadingProject) markDirty();
-                }
-                @Override public void afterTextChanged(Editable s) {}
-            });
-            content.addView(lyrics, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        }
+        addLyricsBlock(content, "歌詞（字幕になります・任意）", 132);
     }
 
     /** 伴奏ファイル取り込み＋デモ。検索を開いている間も残す。 */
@@ -9679,7 +9943,11 @@ public class MainActivity extends Activity {
     private void addYtUrlRow(LinearLayout content) {
         content.addView(sectionLabel("YouTubeカラオケで歌う"));
         LinearLayout searchRow = flowRow();
-        Button search = primaryButton("YouTubeで探す");
+        boolean nothingChosen = flowAccompanimentTrack() == null
+                && flowVocalTrack() == null && !flow.hasYoutube();
+        Button search = nothingChosen
+                ? primaryButton("YouTubeで探す")
+                : secondaryButton("YouTubeで探す");
         search.setTextSize(15);
         search.setSingleLine(true);
         search.setContentDescription(
@@ -10117,22 +10385,7 @@ public class MainActivity extends Activity {
             content.addView(transport);
         }
 
-        content.addView(sectionLabel("歌詞"));
-        content.addView(lyricsActionRow());
-        EditText lyrics = flowTextInput(
-                "歌詞を貼ると、歌いながら見られます", flow.lyrics, true);
-        lyrics.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int a,
-                                                    int b, int c) {}
-            @Override public void onTextChanged(CharSequence s, int a,
-                                                int b, int c) {
-                flow.lyrics = s.toString();
-                if (!loadingProject) markDirty();
-            }
-            @Override public void afterTextChanged(Editable s) {}
-        });
-        content.addView(lyrics, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        addLyricsBlock(content, "歌詞", yt ? 108 : 168);
 
         if (yt) {
             LinearLayout offsetRow = flowRow();
@@ -10496,10 +10749,16 @@ public class MainActivity extends Activity {
         int thumbH = Math.max(72, Math.min(384,
                 thumbW * size[1] / size[0]));
         String originalStyle = scene.styleId;
-        for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+        int styleRows = (UtaiteFlow.STYLE_IDS.length + 2) / 3;
+        for (int rowIdx = 0; rowIdx < styleRows; rowIdx++) {
             LinearLayout row = flowRow();
             for (int col = 0; col < 3; col++) {
                 int i = rowIdx * 3 + col;
+                if (i >= UtaiteFlow.STYLE_IDS.length) {
+                    View spacer = new View(this);
+                    row.addView(spacer, flowWeightLp(68, col == 0));
+                    continue;
+                }
                 final String id = UtaiteFlow.STYLE_IDS[i];
                 boolean selected = id.equals(flow.styleId);
                 LinearLayout cell = new LinearLayout(this);
@@ -10528,7 +10787,7 @@ public class MainActivity extends Activity {
                 thumb.setImageBitmap(VideoScene.render(scene, thumbW,
                         thumbH, time, duration, false));
                 cell.addView(thumb, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
                 TextView label = new TextView(this);
                 label.setText(UtaiteFlow.STYLE_LABELS[i]);
                 label.setTextSize(12);
@@ -10539,7 +10798,7 @@ public class MainActivity extends Activity {
                         ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 cell.addView(label, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
-                row.addView(cell, flowWeightLp(74, col == 0));
+                row.addView(cell, flowWeightLp(68, col == 0));
             }
             grid.addView(row);
         }
@@ -10715,11 +10974,39 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         updateFlowPreview();
 
-        EditText post = flowTextInput("投稿文",
-                UtaiteFlow.postText(titleText, flow), true);
+        if (flowPostDraft == null) {
+            flowPostDraft = UtaiteFlow.postText(titleText, flow);
+        }
+        LinearLayout postHead = flowRow();
+        postHead.addView(sectionLabel("投稿文"),
+                flowWeightLp(48, true));
+        Button postExpand = secondaryButton("大きく編集");
+        postExpand.setTextSize(13);
+        postExpand.setSingleLine(true);
+        postExpand.setContentDescription("投稿文を全画面で編集する");
+        postExpand.setOnClickListener(v -> {
+            textEditorKind = 2;
+            refreshFlowPanel();
+        });
+        LinearLayout.LayoutParams postExpandLp =
+                new LinearLayout.LayoutParams(dp(118), dp(48));
+        postExpandLp.leftMargin = dp(6);
+        postHead.addView(postExpand, postExpandLp);
+        content.addView(postHead);
+        EditText post = flowTextInput("投稿文", flowPostDraft, true);
         post.setTag("flow-post-text");
+        post.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s,
+                                                    int a, int b,
+                                                    int c) {}
+            @Override public void onTextChanged(CharSequence s, int a,
+                                                int b, int c) {
+                flowPostDraft = s.toString();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
         LinearLayout.LayoutParams postLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(92));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(150));
         postLp.topMargin = dp(6);
         content.addView(post, postLp);
 
@@ -10785,6 +11072,7 @@ public class MainActivity extends Activity {
         page.addView(flowPreviewContainer("立ち絵プレビュー"),
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        attachCharacterTouch();
         updateFlowPreview();
 
         LinearLayout pickRow = flowRow();
@@ -10810,6 +11098,53 @@ public class MainActivity extends Activity {
         });
         pickRow.addView(none, flowWeightLp(48, false));
         page.addView(pickRow);
+
+        LinearLayout bgRow = flowRow();
+        Button bgRemove = secondaryButton(characterBgRemoved
+                ? "背景透過済み" : "背景を透過する");
+        bgRemove.setTextSize(13);
+        bgRemove.setSingleLine(true);
+        bgRemove.setEnabled(flowCharacterBitmap != null
+                && !characterBgRemoved);
+        bgRemove.setContentDescription(
+                "単色の背景を透過にする（四隅の色が背景）");
+        bgRemove.setOnClickListener(v -> removeCharacterBackground());
+        bgRow.addView(bgRemove, flowWeightLp(48, true));
+        Button bgCompare = secondaryButton(characterShowOriginal
+                ? "透過後を見る" : "元画像を見る");
+        bgCompare.setTextSize(13);
+        bgCompare.setSingleLine(true);
+        bgCompare.setEnabled(characterBgRemoved
+                && flowCharacterOriginal != null);
+        bgCompare.setOnClickListener(v -> {
+            characterShowOriginal = !characterShowOriginal;
+            refreshFlowPanel();
+        });
+        if (characterBgRemoved) {
+            bgRow.addView(bgCompare, flowWeightLp(48, false));
+        }
+        Button bgUndo = secondaryButton("透過を戻す");
+        bgUndo.setTextSize(13);
+        bgUndo.setSingleLine(true);
+        bgUndo.setEnabled(characterBgRemoved
+                && flowCharacterOriginal != null);
+        bgUndo.setOnClickListener(v -> {
+            flowCharacterBitmap = flowCharacterOriginal;
+            characterBgRemoved = false;
+            characterShowOriginal = false;
+            flowImagesDirty = true;
+            lastThumbnailUri = null;
+            markDirty();
+            saveCurrentProjectAsync(true, null);
+            refreshFlowPanel();
+            toast("背景透過を戻しました");
+        });
+        if (characterBgRemoved) {
+            bgRow.addView(bgUndo, flowWeightLp(48, false));
+        }
+        page.addView(bgRow);
+        page.addView(flowGuide(
+                "プレビューをドラッグで移動、ピンチで大きさ変更"));
 
         LinearLayout mouthRow = flowRow();
         Button mouth = secondaryButton("口差分＋"
@@ -10911,6 +11246,76 @@ public class MainActivity extends Activity {
         return page;
     }
 
+
+    /**
+     * 立ち絵プレビューの直接操作: 1本指ドラッグで移動、
+     * 2本指ピンチで大きさ変更。はみ出しは枠の外へ出ることで
+     * 分かる（オフセットは±0.5までに制限）。
+     */
+    private void attachCharacterTouch() {
+        if (flowPreviewView == null) return;
+        final float[] last = new float[2];
+        final float[] pinchDist = {0f};
+        flowPreviewView.setOnTouchListener((v, event) -> {
+            v.getParent().requestDisallowInterceptTouchEvent(true);
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    last[0] = event.getX();
+                    last[1] = event.getY();
+                    pinchDist[0] = 0f;
+                    return true;
+                case android.view.MotionEvent.ACTION_POINTER_DOWN:
+                    if (event.getPointerCount() >= 2) {
+                        pinchDist[0] = touchDistance(event);
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    if (event.getPointerCount() >= 2
+                            && pinchDist[0] > 0) {
+                        float dist = touchDistance(event);
+                        if (dist > 0) {
+                            double scale = flow.characterScale
+                                    * dist / pinchDist[0];
+                            flow.characterScale = Math.max(0.4,
+                                    Math.min(1.6, scale));
+                            pinchDist[0] = dist;
+                        }
+                    } else if (event.getPointerCount() == 1) {
+                        float dx = event.getX() - last[0];
+                        float dy = event.getY() - last[1];
+                        last[0] = event.getX();
+                        last[1] = event.getY();
+                        if (v.getWidth() > 0 && v.getHeight() > 0) {
+                            flow.characterOffsetX = Math.max(-0.5,
+                                    Math.min(0.5,
+                                            flow.characterOffsetX
+                                                    + dx / v.getWidth()));
+                            flow.characterOffsetY = Math.max(-0.5,
+                                    Math.min(0.5,
+                                            flow.characterOffsetY
+                                                    + dy / v.getHeight()));
+                        }
+                    }
+                    updateFlowPreview();
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    markDirty();
+                    refreshFlowPanel();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private static float touchDistance(
+            android.view.MotionEvent event) {
+        float dx = event.getX(0) - event.getX(1);
+        float dy = event.getY(0) - event.getY(1);
+        return (float) Math.hypot(dx, dy);
+    }
+
     private Button flowToggleChip(String label, boolean on, Runnable toggle) {
         Button chip = flowChip(label + (on ? " ON" : " OFF"), on);
         chip.setContentDescription(label + (on ? "オン" : "オフ"));
@@ -10920,6 +11325,117 @@ public class MainActivity extends Activity {
             refreshFlowPanel();
         });
         return chip;
+    }
+
+
+    /**
+     * 背景透過: 四隅の色を背景色として、端からつながる近い色を
+     * flood fill で透明化する。単色背景（白背景のイラスト等）が
+     * 前提で、複雑な背景の切り抜きはできない。境界は色距離で
+     * フェザーし、元画像は比較・復元用に保持する。
+     */
+    private void removeCharacterBackground() {
+        Bitmap src = flowCharacterBitmap;
+        if (src == null) return;
+        new Thread(() -> {
+            Bitmap out = cutOutBackground(src);
+            handler.post(() -> {
+                if (out == null) {
+                    toast("背景を透過できませんでした。"
+                            + "単色背景の画像で試してください");
+                    return;
+                }
+                flowCharacterOriginal = src;
+                flowCharacterBitmap = out;
+                characterBgRemoved = true;
+                characterShowOriginal = false;
+                flow.characterMask = "none";
+                flowImagesDirty = true;
+                lastThumbnailUri = null;
+                markDirty();
+                saveCurrentProjectAsync(true, null);
+                refreshFlowPanel();
+                toast("背景を透過しました。"
+                        + "「元画像を見る」で見比べられます");
+            });
+        }, "bg-remove").start();
+    }
+
+    private static Bitmap cutOutBackground(Bitmap src) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        if (w < 4 || h < 4) return null;
+        int[] px = new int[w * h];
+        src.getPixels(px, 0, w, 0, 0, w, h);
+        // 背景色は四隅の平均。既に透過が多い画像はそのまま返す。
+        int[] corners = {px[0], px[w - 1], px[(h - 1) * w],
+                px[h * w - 1]};
+        int transparent = 0;
+        for (int c : corners) {
+            if (Color.alpha(c) < 16) transparent++;
+        }
+        if (transparent >= 3) return null;
+        int br = 0, bg = 0, bb = 0, bn = 0;
+        for (int c : corners) {
+            if (Color.alpha(c) < 16) continue;
+            br += Color.red(c); bg += Color.green(c);
+            bb += Color.blue(c); bn++;
+        }
+        if (bn == 0) return null;
+        br /= bn; bg /= bn; bb /= bn;
+        final double hard = 42.0;   // これ以下は完全透明
+        final double soft = 110.0;  // これ以上は不透明、間はフェザー
+        boolean[] visited = new boolean[w * h];
+        int[] queue = new int[w * h];
+        int head = 0, tail = 0;
+        int[][] seeds = {{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}};
+        for (int[] seed : seeds) {
+            int idx = seed[1] * w + seed[0];
+            if (!visited[idx]) { visited[idx] = true; queue[tail++] = idx; }
+        }
+        int removed = 0;
+        while (head < tail) {
+            int idx = queue[head++];
+            int c = px[idx];
+            double dist = colorDistance(c, br, bg, bb);
+            if (dist >= soft && Color.alpha(c) >= 16) continue;
+            int alpha = Color.alpha(c);
+            if (dist <= hard) {
+                alpha = 0;
+            } else {
+                double f = (dist - hard) / (soft - hard);
+                alpha = (int) Math.round(alpha * f);
+            }
+            px[idx] = Color.argb(alpha, Color.red(c),
+                    Color.green(c), Color.blue(c));
+            removed++;
+            int x = idx % w;
+            int y = idx / w;
+            if (x > 0 && !visited[idx - 1]) {
+                visited[idx - 1] = true; queue[tail++] = idx - 1;
+            }
+            if (x < w - 1 && !visited[idx + 1]) {
+                visited[idx + 1] = true; queue[tail++] = idx + 1;
+            }
+            if (y > 0 && !visited[idx - w]) {
+                visited[idx - w] = true; queue[tail++] = idx - w;
+            }
+            if (y < h - 1 && !visited[idx + w]) {
+                visited[idx + w] = true; queue[tail++] = idx + w;
+            }
+        }
+        // 背景がほぼ無い（被写体が全面）場合は失敗として戻す。
+        if (removed < w * h / 100) return null;
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        out.setPixels(px, 0, w, 0, 0, w, h);
+        return out;
+    }
+
+    private static double colorDistance(int c, int r, int g, int b) {
+        double dr = Color.red(c) - r;
+        double dg = Color.green(c) - g;
+        double db = Color.blue(c) - b;
+        return Math.sqrt(dr * dr + dg * dg + db * db);
     }
 
     private void pickFlowImage(int requestCode) {
@@ -10938,6 +11454,9 @@ public class MainActivity extends Activity {
                 handler.post(() -> {
                     if (requestCode == REQ_FLOW_CHARACTER) {
                         flowCharacterBitmap = bmp;
+                        flowCharacterOriginal = null;
+                        characterBgRemoved = false;
+                        characterShowOriginal = false;
                         flow.characterFile = "character.png";
                         flow.characterOn = true;
                     } else if (requestCode == REQ_FLOW_MOUTH) {
@@ -11011,6 +11530,9 @@ public class MainActivity extends Activity {
             flow.mouthFiles.add("mouth_" + (mouth + 1) + ".png");
         }
         flowCharacterBitmap = flowMouthBitmaps.get(0);
+        flowCharacterOriginal = null;
+        characterBgRemoved = false;
+        characterShowOriginal = false;
         flow.characterFile = "character.png";
         flow.characterOn = true;
         flow.characterMask = "none";
@@ -11307,13 +11829,19 @@ public class MainActivity extends Activity {
         scene.theme = theme();
         scene.bgEffect = bgEffect;
         scene.bgImage = "image".equals(flow.bgMode) ? flowBgBitmap : null;
-        scene.character = flow.hasCharacter() ? flowCharacterBitmap : null;
+        scene.character = flow.hasCharacter()
+                ? (characterShowOriginal
+                        && flowCharacterOriginal != null
+                        ? flowCharacterOriginal : flowCharacterBitmap)
+                : null;
         if (scene.character != null) {
             scene.mouthVariants.addAll(flowMouthBitmaps);
         }
         scene.characterMask = flow.characterMask;
         scene.characterPosition = flow.characterPosition;
         scene.characterScale = flow.characterScale;
+        scene.characterOffsetX = flow.characterOffsetX;
+        scene.characterOffsetY = flow.characterOffsetY;
         scene.characterShadow = flow.characterShadow;
         scene.characterOutline = flow.characterOutline;
         scene.lipSyncOn = flow.lipSyncOn;

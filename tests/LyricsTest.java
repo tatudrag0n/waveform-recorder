@@ -54,7 +54,7 @@ public class LyricsTest {
                 !Lrclib.searchUrl("曲", "").contains("artist_name"));
         check("user agent identifies app",
                 Lrclib.USER_AGENT.contains("utAIte WR-25")
-                        && Lrclib.USER_AGENT.contains("v2.15.0")
+                        && Lrclib.USER_AGENT.contains("v2.15.1")
                         && Lrclib.USER_AGENT.contains("github.com"));
 
         // --- mock response parsing

@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 歌ってみた動画の1フレーム描画（6スタイル共通）。
+ * 歌ってみた動画の1フレーム描画（8スタイル共通）。
  * プレビュー・サムネイル・書き出しが同じ絵を使う。
  * 立ち絵の動きは歌唱音量包絡だけから作る（UtaiteFlow.motionAt）。
  */
@@ -37,6 +37,8 @@ public final class VideoScene {
         public String characterMask = "none";
         public String characterPosition = "center";
         public double characterScale = 1.0;
+        public double characterOffsetX = 0;
+        public double characterOffsetY = 0;
         public boolean characterShadow = true;
         public boolean characterOutline;
         public boolean lipSyncOn = true;
@@ -185,6 +187,16 @@ public final class VideoScene {
                 if (!thumbnail) {
                     drawProgress(canvas, scene, width, height, progress);
                 }
+                break;
+            }
+            case UtaiteFlow.STYLE_FULL_LYRICS: {
+                drawFullLyrics(canvas, scene, width, height, timeSec,
+                        progress, thumbnail, portrait, landscape);
+                break;
+            }
+            case UtaiteFlow.STYLE_TEXT_PV: {
+                drawTextPv(canvas, scene, width, height, timeSec,
+                        progress, thumbnail, portrait, landscape);
                 break;
             }
             case UtaiteFlow.STYLE_JACKET:
@@ -685,6 +697,378 @@ public final class VideoScene {
         }
     }
 
+    // ------------------------------------------------- full lyrics / PV
+
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(Math.max(0, Math.min(255, alpha)),
+                Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    private static double easeOutCubic(double f) {
+        double g = 1 - Math.max(0, Math.min(1, f));
+        return 1 - g * g * g;
+    }
+
+    /** 立ち絵を薄く背景に敷く（歌詞が主役のスタイル用）。 */
+    private static void drawFaintCharacter(Canvas canvas, Scene scene,
+                                           int width, int height,
+                                           double timeSec, int alpha) {
+        if (scene.character == null) return;
+        RectF area = new RectF(0, 0, width, height);
+        drawCharacterIn(canvas, scene, area, timeSec, 0.92f, alpha);
+        // 文字が読めるよう一段落とす。
+        Paint scrim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int base = scene.bgImage != null ? Color.rgb(10, 10, 14)
+                : scene.theme.bg;
+        scrim.setColor(withAlpha(base, 110));
+        canvas.drawRect(0, 0, width, height, scrim);
+    }
+
+    /** 歌詞が無いときの絵: 曲名を大きく＋波形。 */
+    private static void drawNoLyrics(Canvas canvas, Scene scene, int width,
+                                     int height, double progress,
+                                     boolean portrait) {
+        drawThumbTitle(canvas, scene, width, height, portrait);
+        drawWaveBars(canvas, scene, width, height,
+                height * (portrait ? 0.52f : 0.56f), height * 0.13f,
+                progress);
+    }
+
+    /**
+     * 全歌詞: 全行を一気に並べ、現在行を太字・アクセント色・大きめで
+     * 強調し、他行は薄くする。収まらない行数では現在行中心へ
+     * 滑らかにスクロール追従する（焦点は UtaiteFlow.fullLyricsFocus）。
+     */
+    private static void drawFullLyrics(Canvas canvas, Scene scene,
+                                       int width, int height,
+                                       double timeSec, double progress,
+                                       boolean thumbnail, boolean portrait,
+                                       boolean landscape) {
+        drawFaintCharacter(canvas, scene, width, height, timeSec, 84);
+        if (scene.lyrics == null || scene.lyrics.isEmpty()) {
+            drawNoLyrics(canvas, scene, width, height, progress, portrait);
+            if (!thumbnail) {
+                drawProgress(canvas, scene, width, height, progress);
+            }
+            return;
+        }
+        if (landscape) {
+            drawCornerTitle(canvas, scene, width, height);
+        } else {
+            drawTitle(canvas, scene, width, height,
+                    portrait ? 0.175f : 0.105f, portrait ? 56f : 60f);
+        }
+        List<UtaiteFlow.LyricLine> lines = scene.lyrics;
+        UtaiteFlow.FullLyricsLayout layout =
+                UtaiteFlow.fullLyricsLayout(width, height, lines.size());
+        int current = thumbnail
+                ? UtaiteFlow.representativePhraseIndex(lines)
+                : UtaiteFlow.lineIndexAt(lines, timeSec);
+        double focus = thumbnail ? current
+                : UtaiteFlow.fullLyricsFocus(lines, timeSec);
+        boolean onImage = scene.bgImage != null;
+        int textColor = onImage ? Color.WHITE : scene.theme.text;
+        int accentColor = onImage || scene.theme.dark
+                ? scene.theme.panelAccent : scene.theme.accentDark;
+        float cx = width * (float) layout.centerXFrac;
+        float maxW = (float) layout.maxWidth;
+        float areaTop = height * (float) layout.topFrac;
+        float areaBottom = height * (float) layout.bottomFrac;
+        float areaH = areaBottom - areaTop;
+
+        // 行ごとの折り返しと高さを先に決める（現在行だけ大きく）。
+        List<List<String>> wrapped = new ArrayList<>();
+        float[] heights = new float[lines.size()];
+        float[] centers = new float[lines.size()];
+        float totalH = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            float size = (float) (i == current ? layout.currentSize
+                    : layout.size);
+            List<String> parts = UtaiteFlow.wrapLyric(lines.get(i).text,
+                    maxW / size, 2);
+            if (parts.isEmpty()) parts.add(lines.get(i).text);
+            wrapped.add(parts);
+            float h = (float) layout.lineHeight
+                    * (i == current ? 1.32f : 1f)
+                    + (parts.size() - 1) * size * 1.18f;
+            heights[i] = h;
+            centers[i] = totalH + h / 2f;
+            totalH += h;
+        }
+        // 焦点の中心を領域中央へ。端では行き過ぎないよう丸める。
+        float scroll;
+        if (totalH <= areaH) {
+            scroll = -(areaH - totalH) / 2f;
+        } else {
+            int lo = Math.max(0, Math.min(lines.size() - 1,
+                    (int) Math.floor(focus)));
+            int hi = Math.min(lines.size() - 1, lo + 1);
+            double frac = Math.max(0, Math.min(1, focus - lo));
+            double focusCenter = centers[lo]
+                    + (centers[hi] - centers[lo]) * frac;
+            scroll = (float) Math.max(0, Math.min(totalH - areaH,
+                    focusCenter - areaH / 2f));
+        }
+
+        canvas.save();
+        canvas.clipRect(0, areaTop, width, areaBottom);
+        float y = areaTop - scroll;
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTextAlign(Paint.Align.CENTER);
+        for (int i = 0; i < lines.size(); i++) {
+            float blockTop = y;
+            y += heights[i];
+            if (y < areaTop || blockTop > areaBottom) continue;
+            boolean isCurrent = i == current;
+            float size = (float) (isCurrent ? layout.currentSize
+                    : layout.size);
+            // 領域の端に近い行は薄くして切れ目を目立たせない。
+            float centerY = blockTop + heights[i] / 2f;
+            double edge = Math.min(centerY - areaTop, areaBottom - centerY)
+                    / Math.max(1f, (float) layout.lineHeight * 1.2f);
+            double edgeFade = totalH <= areaH ? 1
+                    : Math.max(0.15, Math.min(1, edge));
+            int alpha;
+            if (isCurrent) alpha = 255;
+            else if (current >= 0 && i < current) alpha = 96;   // 既唱
+            else if (current >= 0 && i == current + 1) alpha = 190;
+            else alpha = 140;
+            alpha = (int) Math.round(alpha * edgeFade);
+            List<String> parts = wrapped.get(i);
+            float firstBaseline = centerY + size * 0.35f
+                    - (parts.size() - 1) * size * 1.18f / 2f;
+            if (isCurrent) {
+                // 現在行の帯＋左のアクセントバーで置き場所を示す。
+                Paint band = new Paint(Paint.ANTI_ALIAS_FLAG);
+                band.setColor(withAlpha(scene.theme.accent,
+                        onImage ? 70 : 46));
+                float bandW = Math.min(maxW + size * 0.7f,
+                        widest(textPaint(textColor, size, true), parts)
+                                + size * 0.9f);
+                canvas.drawRect(cx - bandW / 2f, blockTop + 2f,
+                        cx + bandW / 2f, blockTop + heights[i] - 2f, band);
+                band.setColor(withAlpha(accentColor, 255));
+                canvas.drawRect(cx - bandW / 2f, blockTop + 2f,
+                        cx - bandW / 2f + Math.max(4f, size * 0.09f),
+                        blockTop + heights[i] - 2f, band);
+            }
+            paint.setTextSize(size);
+            paint.setTypeface(isCurrent
+                    ? Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    : Typeface.DEFAULT);
+            paint.setColor(withAlpha(isCurrent ? accentColor : textColor,
+                    alpha));
+            for (int p = 0; p < parts.size(); p++) {
+                String part = parts.get(p);
+                float baseline = firstBaseline + p * size * 1.18f;
+                if (onImage) {
+                    Paint stroke = new Paint(paint);
+                    stroke.setStyle(Paint.Style.STROKE);
+                    stroke.setStrokeJoin(Paint.Join.ROUND);
+                    stroke.setStrokeWidth(size * 0.10f);
+                    stroke.setColor(Color.argb(
+                            Math.min(220, alpha + 60), 12, 12, 16));
+                    canvas.drawText(part, cx, baseline, stroke);
+                }
+                canvas.drawText(part, cx, baseline, paint);
+            }
+        }
+        canvas.restore();
+        if (!thumbnail) {
+            drawProgress(canvas, scene, width, height, progress);
+        }
+    }
+
+    /**
+     * 文字PV: フレーズごとに文字が大きく現れる。出現アニメーションは
+     * フレーズ番号でフェード／スライド／拡大／1文字ずつを切り替え、
+     * 文字サイズはフレーズ長で自動調整する。字幕タイミング
+     * （scene.lyrics）で駆動し、間奏では直前フレーズを保持する。
+     */
+    private static void drawTextPv(Canvas canvas, Scene scene, int width,
+                                   int height, double timeSec,
+                                   double progress, boolean thumbnail,
+                                   boolean portrait, boolean landscape) {
+        // 背景: アクセント連動のグラデーション＋大きな円。
+        // フレーズごとに円の位置と濃さが変わる。
+        int phraseForBg = thumbnail ? 0
+                : Math.max(0, UtaiteFlow.textPvPhraseIndex(scene.lyrics,
+                        timeSec));
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setDither(true);
+        int accent = scene.theme.accent;
+        bg.setShader(new LinearGradient(0, 0, width, height,
+                withAlpha(accent, scene.theme.dark ? 64 : 40),
+                withAlpha(accent, 0), Shader.TileMode.CLAMP));
+        canvas.drawRect(0, 0, width, height, bg);
+        bg.setShader(null);
+        float discR = Math.min(width, height) * 0.46f;
+        float[] discX = {0.86f, 0.10f, 0.80f, 0.16f};
+        float[] discY = {0.20f, 0.78f, 0.82f, 0.16f};
+        int slot = Math.floorMod(phraseForBg, 4);
+        bg.setColor(withAlpha(accent, scene.theme.dark ? 52 : 34));
+        canvas.drawCircle(width * discX[slot], height * discY[slot],
+                discR, bg);
+        drawFaintCharacter(canvas, scene, width, height, timeSec, 72);
+
+        if (scene.lyrics == null || scene.lyrics.isEmpty()) {
+            drawNoLyrics(canvas, scene, width, height, progress, portrait);
+            if (!thumbnail) {
+                drawProgress(canvas, scene, width, height, progress);
+            }
+            return;
+        }
+        if (landscape) {
+            drawCornerTitle(canvas, scene, width, height);
+        } else if (!thumbnail) {
+            drawTitle(canvas, scene, width, height,
+                    portrait ? 0.175f : 0.105f, portrait ? 52f : 56f);
+        }
+        int idx = thumbnail
+                ? UtaiteFlow.representativePhraseIndex(scene.lyrics)
+                : UtaiteFlow.textPvPhraseIndex(scene.lyrics, timeSec);
+        if (idx < 0) {
+            // 最初のフレーズより前は曲名と波形で待つ。
+            drawNoLyrics(canvas, scene, width, height, progress, portrait);
+            if (!thumbnail) {
+                drawProgress(canvas, scene, width, height, progress);
+            }
+            return;
+        }
+        UtaiteFlow.LyricLine line = scene.lyrics.get(idx);
+        boolean holding = !thumbnail && timeSec >= line.endSec;
+        UtaiteFlow.TextPvLayout layout = UtaiteFlow.textPvLayout(
+                line.text, width, height, idx);
+        float size = (float) layout.size;
+        float maxW = (float) layout.maxWidth;
+        Paint paint = textPaint(Color.WHITE, size, true);
+        List<String> parts = UtaiteFlow.wrapLyric(line.text, maxW / size,
+                layout.maxLines);
+        if (parts.isEmpty()) parts.add(line.text);
+        while (size > layout.size * 0.72f && widest(paint, parts) > maxW) {
+            size *= 0.94f;
+            paint.setTextSize(size);
+            parts = UtaiteFlow.wrapLyric(line.text, maxW / size,
+                    layout.maxLines);
+        }
+
+        // 出現の進み具合。短いフレーズでも最低限の時間で出す。
+        double lineDur = Math.max(0.2, line.endSec - line.startSec);
+        double animDur = Math.min(0.65, Math.max(0.28, lineDur * 0.4));
+        double anim = thumbnail ? 1
+                : Math.max(0, Math.min(1,
+                        (timeSec - line.startSec) / animDur));
+        double eased = easeOutCubic(anim);
+        // 次フレーズ直前で少し引いて切り替えを滑らかにする。
+        double exitFade = 1;
+        if (!thumbnail && idx + 1 < scene.lyrics.size()) {
+            double nextStart = scene.lyrics.get(idx + 1).startSec;
+            if (timeSec > nextStart - 0.16 && timeSec < nextStart) {
+                exitFade = 0.35 + 0.65 * (nextStart - timeSec) / 0.16;
+            }
+        }
+        double alphaMul = (holding ? 0.55 : 1) * exitFade;
+
+        boolean onImage = scene.bgImage != null;
+        boolean accentPhrase = Math.floorMod(idx, 4) == 2;
+        int color = accentPhrase
+                ? (onImage || scene.theme.dark
+                        ? scene.theme.panelAccent : scene.theme.accentDark)
+                : (onImage ? Color.WHITE : scene.theme.text);
+        float cx = width * (float) layout.centerXFrac;
+        float centerY = height * (float) layout.centerYFrac;
+        float lineH = size * 1.18f;
+        float firstBaseline = centerY + size * 0.35f
+                - (parts.size() - 1) * lineH / 2f;
+
+        canvas.save();
+        float dx = 0;
+        float dy = 0;
+        float scale = 1f;
+        double alpha = alphaMul;
+        int revealChars = Integer.MAX_VALUE;
+        switch (layout.effect) {
+            case UtaiteFlow.TEXT_PV_SLIDE:
+                dx = (float) ((1 - eased) * width * 0.14
+                        * (idx % 2 == 0 ? 1 : -1));
+                alpha *= 0.25 + 0.75 * eased;
+                break;
+            case UtaiteFlow.TEXT_PV_SCALE: {
+                // 少し行き過ぎて戻る拡大。
+                double back = 1 + 2.2 * Math.pow(anim - 1, 3)
+                        + 1.2 * Math.pow(anim - 1, 2);
+                scale = (float) (0.68 + 0.32 * Math.min(1.06, back));
+                alpha *= Math.min(1, anim * 1.6);
+                break;
+            }
+            case UtaiteFlow.TEXT_PV_TYPEWRITER: {
+                int total = 0;
+                for (String part : parts) total += part.length();
+                double typeDur = Math.min(lineDur * 0.75,
+                        Math.max(0.3, total * 0.085));
+                double f = thumbnail ? 1 : Math.max(0, Math.min(1,
+                        (timeSec - line.startSec) / typeDur));
+                revealChars = (int) Math.ceil(f * total);
+                break;
+            }
+            case UtaiteFlow.TEXT_PV_FADE:
+            default:
+                dy = (float) ((1 - eased) * height * 0.025);
+                alpha *= eased;
+                break;
+        }
+        canvas.translate(cx + dx, centerY + dy);
+        canvas.scale(scale, scale);
+        canvas.translate(-cx, -centerY);
+        paint.setColor(withAlpha(color,
+                (int) Math.round(255 * Math.max(0, Math.min(1, alpha)))));
+        int shown = 0;
+        for (int p = 0; p < parts.size(); p++) {
+            String part = parts.get(p);
+            if (shown >= revealChars) break;
+            String visible = part.substring(0,
+                    Math.min(part.length(), revealChars - shown));
+            shown += part.length();
+            float baseline = firstBaseline + p * lineH;
+            // 1文字ずつ表示中も行の置き場所が動かないよう、
+            // 全文の幅で左端を決めて左揃えで描く。
+            if (layout.effect == UtaiteFlow.TEXT_PV_TYPEWRITER
+                    && visible.length() < part.length()) {
+                Paint left = new Paint(paint);
+                left.setTextAlign(Paint.Align.LEFT);
+                float leftX = cx - paint.measureText(part) / 2f;
+                if (onImage) {
+                    Paint stroke = new Paint(left);
+                    stroke.setStyle(Paint.Style.STROKE);
+                    stroke.setStrokeJoin(Paint.Join.ROUND);
+                    stroke.setStrokeWidth(size * 0.09f);
+                    stroke.setColor(Color.argb(210, 12, 12, 16));
+                    canvas.drawText(visible, leftX, baseline, stroke);
+                }
+                canvas.drawText(visible, leftX, baseline, left);
+            } else {
+                drawOutlined(canvas, visible, cx, baseline, paint,
+                        onImage, 0.09f);
+            }
+        }
+        // アクセントの罫が出現と一緒に伸びる。
+        float ruleW = Math.min(maxW, widest(paint, parts))
+                * (float) Math.max(0.08, eased);
+        float ruleY = firstBaseline + (parts.size() - 1) * lineH
+                + size * 0.34f;
+        Paint rule = new Paint(Paint.ANTI_ALIAS_FLAG);
+        rule.setColor(withAlpha(
+                onImage || scene.theme.dark
+                        ? scene.theme.panelAccent : scene.theme.accentDark,
+                (int) Math.round(255 * alphaMul * Math.min(1, anim * 1.5))));
+        canvas.drawRect(cx - ruleW / 2f, ruleY, cx + ruleW / 2f,
+                ruleY + Math.max(5f, size * 0.055f), rule);
+        canvas.restore();
+        if (!thumbnail) {
+            drawProgress(canvas, scene, width, height, progress);
+        }
+    }
+
     private static void shrink(Paint paint, String text, float maxWidth,
                                float minSize) {
         float size = paint.getTextSize();
@@ -838,6 +1222,13 @@ public final class VideoScene {
     private static void drawCharacterIn(Canvas canvas, Scene scene,
                                         RectF area, double timeSec,
                                         double heightFrac) {
+        drawCharacterIn(canvas, scene, area, timeSec, heightFrac, 255);
+    }
+
+    /** @param alpha 255未満なら薄く敷く（影・縁取りは省略）。 */
+    private static void drawCharacterIn(Canvas canvas, Scene scene,
+                                        RectF area, double timeSec,
+                                        double heightFrac, int alpha) {
         Bitmap base = scene.character;
         if (base == null) return;
         float frameAspect = area.width() / Math.max(1f, area.height());
@@ -849,6 +1240,8 @@ public final class VideoScene {
                 area.top + (float) r[1] * area.height(),
                 area.left + (float) r[2] * area.width(),
                 area.top + (float) r[3] * area.height());
+        rect.offset((float) scene.characterOffsetX * area.width(),
+                (float) scene.characterOffsetY * area.height());
         UtaiteFlow.Motion motion = UtaiteFlow.motionAt(scene.envelope,
                 VideoExporter.FPS, timeSec, scene.vocalOffsetSec,
                 scene.lipSyncOn, scene.swayOn);
@@ -880,7 +1273,8 @@ public final class VideoScene {
 
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setFilterBitmap(true);
-        if (scene.characterShadow) {
+        paint.setAlpha(Math.max(0, Math.min(255, alpha)));
+        if (alpha >= 255 && scene.characterShadow) {
             Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             shadowPaint.setFilterBitmap(true);
             shadowPaint.setColorFilter(new PorterDuffColorFilter(
@@ -889,7 +1283,7 @@ public final class VideoScene {
             sr.offset(10f * u, 14f * u);
             drawCharacterBitmap(canvas, drawBmp, sr, scene, shadowPaint);
         }
-        if (scene.characterOutline) {
+        if (alpha >= 255 && scene.characterOutline) {
             Paint outlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             outlinePaint.setFilterBitmap(true);
             int outlineColor = scene.theme.dark || scene.bgImage != null
@@ -905,7 +1299,7 @@ public final class VideoScene {
                 drawCharacterBitmap(canvas, drawBmp, or, scene, outlinePaint);
             }
         }
-        drawCharacterBitmap(canvas, drawBmp, rect, scene, paint);
+        drawCharacterBitmap(canvas, drawBmp, rect, scene, paint, alpha);
         if (mouthPart != null) {
             float mw = rect.width() * 0.38f;
             float mh = mw * mouthPart.getHeight() / mouthPart.getWidth();
@@ -921,6 +1315,12 @@ public final class VideoScene {
     private static void drawCharacterBitmap(Canvas canvas, Bitmap bmp,
                                             RectF rect, Scene scene,
                                             Paint paint) {
+        drawCharacterBitmap(canvas, bmp, rect, scene, paint, 255);
+    }
+
+    private static void drawCharacterBitmap(Canvas canvas, Bitmap bmp,
+                                            RectF rect, Scene scene,
+                                            Paint paint, int alpha) {
         String mask = scene.characterMask == null
                 ? "none" : scene.characterMask;
         if ("circle".equals(mask) || "rect".equals(mask)) {
@@ -943,7 +1343,7 @@ public final class VideoScene {
             Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
             ring.setStyle(Paint.Style.STROKE);
             ring.setStrokeWidth(Math.max(3f, side * 0.012f));
-            ring.setColor(scene.theme.accent);
+            ring.setColor(withAlpha(scene.theme.accent, alpha));
             if ("circle".equals(mask)) {
                 canvas.drawCircle(square.centerX(), square.centerY(),
                         side / 2f - ring.getStrokeWidth() / 2, ring);

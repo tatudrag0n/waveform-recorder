@@ -38,8 +38,8 @@ android {
         applicationId = "com.mct.waverec"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "2.15.0"
+        versionCode = 28
+        versionName = "2.15.1"
 
         // 文字起こし用 whisper.cpp（CPUのみ）。モデルは同梱しない。
         ndk {

@@ -15,7 +15,7 @@
 import type { LyricTiming } from "./utaite";
 
 export const LRCLIB_SEARCH_URL = "https://lrclib.net/api/search";
-const CLIENT_ID = "utAIte WR-25 v0.4.0 (https://github.com/tatudrag0n/waveform-recorder)";
+const CLIENT_ID = "utAIte WR-25 v0.4.1 (https://github.com/tatudrag0n/waveform-recorder)";
 
 export interface LyricsCandidate {
   id: number;

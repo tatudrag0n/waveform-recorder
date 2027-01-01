@@ -35,7 +35,7 @@ public final class Lrclib {
 
     public static final String API_BASE = "https://lrclib.net/api";
     public static final String USER_AGENT =
-            "utAIte WR-25 v2.15.0 "
+            "utAIte WR-25 v2.15.1 "
                     + "(https://github.com/tatudrag0n/waveform-recorder)";
     /** Minimum gap between requests, per the API docs (200-500ms). */
     static final long MIN_GAP_MS = 350;

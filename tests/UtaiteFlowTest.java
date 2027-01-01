@@ -78,6 +78,7 @@ public class UtaiteFlowTest {
         postText();
         motion();
         geometry();
+        styles();
         subtitleLayout();
         projectRoundTrip();
         System.out.println("UtaiteFlowTest: " + passed + " passed, "
@@ -276,7 +277,140 @@ public class UtaiteFlowTest {
                 && big[3] <= 1.01);
         check("style normalize", UtaiteFlow.STYLE_CHARACTER.equals(
                 UtaiteFlow.normalizeStyle("bogus")));
-        check("six styles", UtaiteFlow.STYLE_IDS.length == 6);
+        check("eight styles", UtaiteFlow.STYLE_IDS.length == 8);
+    }
+
+    static void styles() {
+        // 8種のID/ラベル対応と正規化（未知・nullは既定へ）。
+        check("style ids/labels same length",
+                UtaiteFlow.STYLE_IDS.length
+                        == UtaiteFlow.STYLE_LABELS.length);
+        java.util.Set<String> ids = new java.util.HashSet<>(
+                java.util.Arrays.asList(UtaiteFlow.STYLE_IDS));
+        check("style ids unique", ids.size() == 8);
+        boolean labelsOk = true;
+        for (int i = 0; i < UtaiteFlow.STYLE_IDS.length; i++) {
+            String id = UtaiteFlow.STYLE_IDS[i];
+            if (!id.equals(UtaiteFlow.normalizeStyle(id))
+                    || !UtaiteFlow.STYLE_LABELS[i].equals(
+                            UtaiteFlow.styleLabel(id))
+                    || UtaiteFlow.STYLE_LABELS[i].isEmpty()) {
+                labelsOk = false;
+            }
+        }
+        check("style id/label correspondence", labelsOk);
+        check("full lyrics id/label",
+                "full-lyrics".equals(UtaiteFlow.STYLE_FULL_LYRICS)
+                        && "全歌詞".equals(UtaiteFlow.styleLabel(
+                                UtaiteFlow.STYLE_FULL_LYRICS))
+                        && UtaiteFlow.STYLE_FULL_LYRICS.equals(
+                                UtaiteFlow.normalizeStyle("full-lyrics")));
+        check("text pv id/label",
+                "text-pv".equals(UtaiteFlow.STYLE_TEXT_PV)
+                        && "文字PV".equals(UtaiteFlow.styleLabel(
+                                UtaiteFlow.STYLE_TEXT_PV))
+                        && UtaiteFlow.STYLE_TEXT_PV.equals(
+                                UtaiteFlow.normalizeStyle("text-pv")));
+        check("style normalize unknown/null",
+                UtaiteFlow.STYLE_CHARACTER.equals(
+                        UtaiteFlow.normalizeStyle("bogus"))
+                        && UtaiteFlow.STYLE_CHARACTER.equals(
+                                UtaiteFlow.normalizeStyle(null))
+                        && UtaiteFlow.STYLE_CHARACTER.equals(
+                                UtaiteFlow.normalizeStyle("")));
+
+        // 全歌詞レイアウト: 少ない行は大きく、多い行は下限でスクロール。
+        UtaiteFlow.FullLyricsLayout few =
+                UtaiteFlow.fullLyricsLayout(1080, 1920, 6);
+        UtaiteFlow.FullLyricsLayout many =
+                UtaiteFlow.fullLyricsLayout(1080, 1920, 60);
+        check("full lyrics few bigger", few.size > many.size);
+        check("full lyrics floor readable", many.size >= 1080 * 0.034 - 1);
+        check("full lyrics current bigger",
+                few.currentSize > few.size);
+        check("full lyrics portrait safe area",
+                few.topFrac >= 0.15 && few.bottomFrac <= 0.72
+                        && Math.abs(few.centerXFrac - 0.45) < 0.01
+                        && few.maxWidth <= 1080 * 0.80);
+        UtaiteFlow.FullLyricsLayout land =
+                UtaiteFlow.fullLyricsLayout(1920, 1080, 20);
+        check("full lyrics landscape safe area",
+                land.bottomFrac <= 0.88 && land.maxWidth <= 1920 * 0.90
+                        && land.size >= 1080 * 0.034 - 1);
+        UtaiteFlow.FullLyricsLayout square =
+                UtaiteFlow.fullLyricsLayout(1080, 1080, 20);
+        check("full lyrics square safe area",
+                square.bottomFrac <= 0.88 && square.topFrac >= 0.10);
+
+        // 全歌詞の焦点: 開始前は0、行中はその行、間奏は前行で保持、
+        // 切り替え前後は滑らかに中間値を取る。
+        List<UtaiteFlow.LyricLine> lines = new ArrayList<>();
+        lines.add(new UtaiteFlow.LyricLine("いち", 2, 4));
+        lines.add(new UtaiteFlow.LyricLine("に", 4, 6));
+        lines.add(new UtaiteFlow.LyricLine("さん", 10, 12));
+        near("full focus before first",
+                UtaiteFlow.fullLyricsFocus(lines, 0), 0, 1e-9);
+        near("full focus in line",
+                UtaiteFlow.fullLyricsFocus(lines, 5), 1, 1e-9);
+        double mid = UtaiteFlow.fullLyricsFocus(lines, 4.05);
+        check("full focus smooth transition", mid > 0 && mid < 1);
+        near("full focus holds in gap",
+                UtaiteFlow.fullLyricsFocus(lines, 8), 1, 1e-9);
+        near("full focus after last",
+                UtaiteFlow.fullLyricsFocus(lines, 20), 2, 1e-9);
+        near("full focus empty",
+                UtaiteFlow.fullLyricsFocus(new ArrayList<>(), 5), 0, 1e-9);
+
+        // 文字PV: 演出はフレーズ番号で4種を循環する。
+        check("text pv effects cycle",
+                UtaiteFlow.textPvEffect(0) == UtaiteFlow.TEXT_PV_FADE
+                        && UtaiteFlow.textPvEffect(1)
+                                == UtaiteFlow.TEXT_PV_SLIDE
+                        && UtaiteFlow.textPvEffect(2)
+                                == UtaiteFlow.TEXT_PV_SCALE
+                        && UtaiteFlow.textPvEffect(3)
+                                == UtaiteFlow.TEXT_PV_TYPEWRITER
+                        && UtaiteFlow.textPvEffect(4)
+                                == UtaiteFlow.TEXT_PV_FADE);
+        // 短いフレーズほど特大、長いものは最大3行。
+        UtaiteFlow.TextPvLayout shortPv =
+                UtaiteFlow.textPvLayout("ゆめ", 1080, 1920, 0);
+        UtaiteFlow.TextPvLayout longPv = UtaiteFlow.textPvLayout(
+                "あさのひかりにうたをのせてかぜのなかへあるきだそう",
+                1080, 1920, 1);
+        check("text pv short huge", shortPv.size > longPv.size * 1.8
+                && shortPv.maxLines == 1);
+        check("text pv long max 3 lines",
+                longPv.maxLines >= 2 && longPv.maxLines <= 3
+                        && longPv.size >= 1080 * 0.045 - 1);
+        check("text pv portrait safe area",
+                shortPv.centerYFrac >= 0.17 && shortPv.centerYFrac <= 0.72
+                        && Math.abs(shortPv.centerXFrac - 0.45) < 0.01);
+        // 縦位置はフレーズごとに少し変わる。
+        double y0 = UtaiteFlow.textPvLayout("かぜのなかへ", 1920, 1080, 0)
+                .centerYFrac;
+        double y1 = UtaiteFlow.textPvLayout("かぜのなかへ", 1920, 1080, 1)
+                .centerYFrac;
+        check("text pv y varies by phrase", Math.abs(y0 - y1) > 0.02);
+        // フレーズ選択: 開始前は-1、間奏は直前を保持。
+        check("text pv index before first",
+                UtaiteFlow.textPvPhraseIndex(lines, 1) == -1);
+        check("text pv index in line",
+                UtaiteFlow.textPvPhraseIndex(lines, 5) == 1);
+        check("text pv index holds in gap",
+                UtaiteFlow.textPvPhraseIndex(lines, 8) == 1);
+        check("text pv index empty",
+                UtaiteFlow.textPvPhraseIndex(new ArrayList<>(), 5) == -1);
+        // 代表フレーズ: 特大にできる長さの中で最長。
+        List<UtaiteFlow.LyricLine> rep = new ArrayList<>();
+        rep.add(new UtaiteFlow.LyricLine("ゆめ", 0, 2));
+        rep.add(new UtaiteFlow.LyricLine("かぜのなかへあるきだそう", 2, 4));
+        rep.add(new UtaiteFlow.LyricLine("あ".repeat(40), 4, 6));
+        check("representative phrase",
+                UtaiteFlow.representativePhraseIndex(rep) == 1);
+        check("representative empty",
+                UtaiteFlow.representativePhraseIndex(
+                        new ArrayList<>()) == -1);
     }
 
     static void subtitleLayout() {

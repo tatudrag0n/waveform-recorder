@@ -94,6 +94,8 @@ public final class ProjectStore {
         public String flowCharacterMask = "none";
         public String flowCharacterPosition = "center";
         public double flowCharacterScale = 1.0;
+        public double flowCharacterOffsetX = 0;
+        public double flowCharacterOffsetY = 0;
         public boolean flowCharacterShadow = true;
         public boolean flowCharacterOutline = false;
         public boolean flowLipSyncOn = true;
@@ -256,6 +258,8 @@ public final class ProjectStore {
         field(sb, "flowCharacterMask", d.flowCharacterMask, false);
         field(sb, "flowCharacterPosition", d.flowCharacterPosition, false);
         field(sb, "flowCharacterScale", d.flowCharacterScale, false);
+        field(sb, "flowCharacterOffsetX", d.flowCharacterOffsetX, false);
+        field(sb, "flowCharacterOffsetY", d.flowCharacterOffsetY, false);
         field(sb, "flowCharacterShadow", d.flowCharacterShadow, false);
         field(sb, "flowCharacterOutline", d.flowCharacterOutline, false);
         field(sb, "flowLipSyncOn", d.flowLipSyncOn, false);
@@ -444,6 +448,10 @@ public final class ProjectStore {
         d.flowCharacterPosition = str(m, "flowCharacterPosition", "center");
         d.flowCharacterScale = clampDbl(
                 dbl(m, "flowCharacterScale", 1.0), 0.4, 1.6);
+        d.flowCharacterOffsetX = clampDbl(
+                dbl(m, "flowCharacterOffsetX", 0), -0.5, 0.5);
+        d.flowCharacterOffsetY = clampDbl(
+                dbl(m, "flowCharacterOffsetY", 0), -0.5, 0.5);
         d.flowCharacterShadow = bool(m, "flowCharacterShadow", true);
         d.flowCharacterOutline = bool(m, "flowCharacterOutline", false);
         d.flowLipSyncOn = bool(m, "flowLipSyncOn", true);

@@ -25,13 +25,17 @@ public final class UtaiteFlow {
     public static final String STYLE_KARAOKE = "karaoke";     // カラオケ字幕
     public static final String STYLE_LYRICS = "lyrics";       // シンプル歌詞
     public static final String STYLE_JACKET = "jacket";       // ジャケット風
+    public static final String STYLE_FULL_LYRICS = "full-lyrics"; // 全歌詞
+    public static final String STYLE_TEXT_PV = "text-pv";     // 文字PV
 
     public static final String[] STYLE_IDS = {
             STYLE_CHARACTER, STYLE_WAVEFORM, STYLE_TRACKS,
-            STYLE_KARAOKE, STYLE_LYRICS, STYLE_JACKET};
+            STYLE_KARAOKE, STYLE_LYRICS, STYLE_JACKET,
+            STYLE_FULL_LYRICS, STYLE_TEXT_PV};
     public static final String[] STYLE_LABELS = {
             "立ち絵＋歌詞", "波形＋歌詞", "トラック映像",
-            "カラオケ字幕", "シンプル歌詞", "ジャケット風"};
+            "カラオケ字幕", "シンプル歌詞", "ジャケット風",
+            "全歌詞", "文字PV"};
 
     public static String normalizeStyle(String id) {
         if (id != null) {
@@ -89,6 +93,9 @@ public final class UtaiteFlow {
         public String characterPosition = "center";
         /** 大きさ 0.4..1.6（1=標準） */
         public double characterScale = 1.0;
+        /** プレビュー直接ドラッグの位置ずれ（画面幅/高さ比 -0.5..0.5）。 */
+        public double characterOffsetX = 0;
+        public double characterOffsetY = 0;
         public boolean characterShadow = true;
         public boolean characterOutline = false;
         public boolean lipSyncOn = true;
@@ -128,6 +135,8 @@ public final class UtaiteFlow {
             s.characterMask = characterMask;
             s.characterPosition = characterPosition;
             s.characterScale = characterScale;
+            s.characterOffsetX = characterOffsetX;
+            s.characterOffsetY = characterOffsetY;
             s.characterShadow = characterShadow;
             s.characterOutline = characterOutline;
             s.lipSyncOn = lipSyncOn;
@@ -915,6 +924,204 @@ public final class UtaiteFlow {
         if (portrait) return width * 0.082;
         if (landscape) return height * 0.095;
         return width * 0.085;
+    }
+
+    // ------------------------------------------- full lyrics / text PV
+
+    /**
+     * 全歌詞のレイアウト（動画実寸px）。安全領域（縦型は上部UIと
+     * 下部UI・右ボタン列を避ける）の中に全行を並べ、行数が少ない
+     * ときは文字を大きくして画面を使い、多いときは読める下限を
+     * 保って現在行中心にスクロールする。
+     */
+    public static final class FullLyricsLayout {
+        public double size;
+        public double currentSize;
+        public double lineHeight;
+        public double maxWidth;
+        public double centerXFrac;
+        /** 歌詞領域の上端・下端（画面高比）。曲名はこの上。 */
+        public double topFrac;
+        public double bottomFrac;
+    }
+
+    public static FullLyricsLayout fullLyricsLayout(int width, int height,
+                                                    int lineCount) {
+        FullLyricsLayout l = new FullLyricsLayout();
+        boolean portrait = height > width * 1.2;
+        boolean landscape = width > height * 1.2;
+        double minDim = Math.min(width, height);
+        if (portrait) {
+            l.topFrac = 0.215;
+            l.bottomFrac = 0.72;
+            l.centerXFrac = 0.45;
+            l.maxWidth = width * 0.76;
+        } else if (landscape) {
+            l.topFrac = 0.12;
+            l.bottomFrac = 0.86;
+            l.centerXFrac = 0.5;
+            l.maxWidth = width * 0.86;
+        } else {
+            l.topFrac = 0.165;
+            l.bottomFrac = 0.86;
+            l.centerXFrac = 0.5;
+            l.maxWidth = width * 0.84;
+        }
+        double areaH = height * (l.bottomFrac - l.topFrac);
+        double cap = minDim * (landscape ? 0.072 : 0.064);
+        double floor = minDim * 0.034;
+        double size = minDim * (landscape ? 0.050 : 0.044);
+        if (lineCount > 0) {
+            // 全行が収まる大きさに合わせる（行間1.55倍で見積もる）。
+            // 多すぎる場合は読める下限を保ってスクロールする。
+            double fit = areaH / (lineCount * 1.55);
+            size = Math.max(floor, Math.min(cap, fit));
+        }
+        l.size = size;
+        l.currentSize = size * 1.32;
+        l.lineHeight = size * 1.55;
+        return l;
+    }
+
+    /**
+     * 全歌詞スクロールの焦点（行indexの連続値）。行の開始前後
+     * 0.45秒で前行から現在行へ滑らかに移り、それ以外は現在行に
+     * 留まる。間奏（行間ギャップ）では次行の直前まで前行に留まる
+     * ので、タイミングが粗くても流れ続けない。
+     */
+    public static double fullLyricsFocus(List<LyricLine> lines,
+                                         double timeSec) {
+        if (lines == null || lines.isEmpty()) return 0;
+        if (timeSec <= lines.get(0).startSec) return 0;
+        int idx = lineIndexAt(lines, timeSec);
+        int target;
+        if (idx >= 0) {
+            target = idx;
+        } else {
+            // ギャップ中: 次に始まる行の1つ前（無ければ最終行）。
+            target = lines.size() - 1;
+            for (int i = 0; i < lines.size(); i++) {
+                if (lines.get(i).startSec > timeSec) {
+                    target = Math.max(0, i - 1);
+                    break;
+                }
+            }
+        }
+        if (target == 0) return 0;
+        double start = lines.get(target).startSec;
+        double from = start - 0.15;
+        double to = start + 0.30;
+        if (timeSec <= from) return target - 1;
+        if (timeSec >= to) return target;
+        double f = (timeSec - from) / (to - from);
+        double smooth = f * f * (3 - 2 * f);
+        return target - 1 + smooth;
+    }
+
+    /** 文字PVの出現アニメーション（フレーズ番号で切り替え）。 */
+    public static final int TEXT_PV_FADE = 0;
+    public static final int TEXT_PV_SLIDE = 1;
+    public static final int TEXT_PV_SCALE = 2;
+    public static final int TEXT_PV_TYPEWRITER = 3;
+
+    public static int textPvEffect(int phraseIndex) {
+        return Math.floorMod(phraseIndex, 4);
+    }
+
+    /**
+     * 文字PVで表示するフレーズindex。現在行があればそれ、間奏中は
+     * 直前のフレーズを保持し、最初の行より前は -1（曲名を出す）。
+     */
+    public static int textPvPhraseIndex(List<LyricLine> lines,
+                                        double timeSec) {
+        if (lines == null || lines.isEmpty()) return -1;
+        int idx = lineIndexAt(lines, timeSec);
+        if (idx >= 0) return idx;
+        int prev = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).startSec <= timeSec) prev = i;
+            else break;
+        }
+        return prev;
+    }
+
+    /**
+     * サムネイル等で大きく出す代表フレーズ。特大にできる長さ
+     * （20単位以下）の中で最長の行。全部長ければ最短の行。
+     */
+    public static int representativePhraseIndex(List<LyricLine> lines) {
+        if (lines == null || lines.isEmpty()) return -1;
+        int best = -1;
+        double bestUnits = -1;
+        int shortest = 0;
+        double shortestUnits = Double.MAX_VALUE;
+        for (int i = 0; i < lines.size(); i++) {
+            double units = lyricUnits(lines.get(i).text);
+            if (units < shortestUnits) {
+                shortestUnits = units;
+                shortest = i;
+            }
+            if (units <= 20 && units > bestUnits) {
+                bestUnits = units;
+                best = i;
+            }
+        }
+        return best >= 0 ? best : shortest;
+    }
+
+    /**
+     * 文字PVの1フレーズのレイアウト（動画実寸px）。短いほど特大、
+     * 長いものは最大3行に収める。縦位置はフレーズごとに少し変え、
+     * 安全領域からはみ出さない範囲に丸める。
+     */
+    public static final class TextPvLayout {
+        public double size;
+        public int maxLines;
+        public double maxWidth;
+        public double centerXFrac;
+        public double centerYFrac;
+        public int effect;
+    }
+
+    public static TextPvLayout textPvLayout(String text, int width,
+                                            int height, int phraseIndex) {
+        TextPvLayout l = new TextPvLayout();
+        boolean portrait = height > width * 1.2;
+        boolean landscape = width > height * 1.2;
+        double minDim = Math.min(width, height);
+        l.maxWidth = width * (portrait ? 0.80 : 0.88);
+        l.centerXFrac = portrait ? 0.45 : 0.5;
+        l.effect = textPvEffect(phraseIndex);
+        double availH = height * (portrait ? 0.50 : landscape ? 0.64 : 0.58);
+        double cap = minDim * (landscape ? 0.26 : 0.21);
+        double floor = minDim * 0.045;
+        double units = Math.max(1, lyricUnits(text));
+        // 行数ごとに「幅・高さの両方に収まる最大サイズ」を出し、
+        // 一番大きくできる行数を選ぶ（僅差なら行数が少ない方）。
+        double bestSize = -1;
+        int bestLines = 1;
+        for (int lines = 1; lines <= 3; lines++) {
+            double perLine = units / lines * 1.08; // 折り返しの余り分
+            double byWidth = l.maxWidth / perLine;
+            double byHeight = availH / (lines * 1.18);
+            double size = Math.min(cap, Math.min(byWidth, byHeight));
+            if (size > bestSize * 1.06) {
+                bestSize = size;
+                bestLines = lines;
+            }
+        }
+        l.size = Math.max(floor, bestSize);
+        l.maxLines = bestLines;
+        double[] yPattern = {0.50, 0.43, 0.56, 0.46, 0.53};
+        double centerY = yPattern[Math.floorMod(phraseIndex,
+                yPattern.length)];
+        if (portrait) centerY = 0.47 + (centerY - 0.50) * 0.8;
+        double halfBlock = l.size * bestLines * 1.18 / 2 / height;
+        double topSafe = portrait ? 0.17 : 0.10;
+        double bottomSafe = portrait ? 0.72 : 0.88;
+        l.centerYFrac = Math.max(topSafe + halfBlock,
+                Math.min(bottomSafe - halfBlock, centerY));
+        return l;
     }
 
     /** 文字の概算幅（全角=1）。描画前の折り返し判定用。 */

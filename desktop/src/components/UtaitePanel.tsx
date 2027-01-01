@@ -9,13 +9,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { openExternalUrl, pickFile } from "../app/files";
 import { fmtTime, laneClip, type AppProject } from "../app/model";
 import {
-  ASPECT_DIMS, buildPostText, findVocalLane, parseLyrics, UTAITE_SCREENS, VIDEO_STYLES,
+  ASPECT_DIMS, buildPostText, CHARACTER_SCALE_MAX, CHARACTER_SCALE_MIN,
+  clampCharacterOffset, clampCharacterScale, findVocalLane, parseLyrics,
+  UTAITE_SCREENS, VIDEO_STYLES,
   type CharacterMask, type CharacterPosition, type UtaiteState, type UtaiteStep,
   type VideoAspect, type VideoStyleId,
 } from "../app/utaite";
 import {
-  drawVideoFrame, loadVideoImages, prepareVideoScene, type VideoImages,
+  characterRect, drawVideoFrame, loadVideoImages, prepareVideoScene,
+  type CharacterRect, type VideoImages,
 } from "../app/video";
+import {
+  borderTransparentRatio, dataUrlToImageData, removeBackgroundFromDataUrl,
+} from "../app/bgRemove";
 import {
   candidateToLyrics, searchLrclib, LyricsSearchError, type LyricsCandidate,
 } from "../app/lyrics";
@@ -130,12 +136,69 @@ export function UtaitePanel(props: UtaitePanelProps) {
   useEffect(() => { if (props.playing) setPreviewT(props.playhead); }, [props.playing, props.playhead]);
   const previewRef = useRef<HTMLCanvasElement>(null);
   const [pw, ph] = ASPECT_DIMS[state.aspect];
+  /* 立ち絵の直接操作（ドラッグ移動・ハンドル/ホイール拡縮）。
+     「立ち絵＋字幕」スタイルのプレビューでのみ有効で、位置オフセットと
+     スケールは状態に保存され書き出しにも同じ値が使われる。 */
+  const charEditable = step === "video" && state.videoStyle === "character"
+    && !!images.character;
+  const [charHover, setCharHover] = useState(false);
+  const [charDragging, setCharDragging] = useState(false);
+  const dragRef = useRef<null | {
+    mode: "move" | "resize";
+    startX: number; startY: number;
+    origOffsetX: number; origOffsetY: number; origScale: number;
+    rect: CharacterRect;
+  }>(null);
+  const [videoTab, setVideoTab] = useState<"style" | "bg" | "character">("style");
+
   useEffect(() => {
     const canvas = previewRef.current;
     if (!canvas || step !== "video") return;
     const g = canvas.getContext("2d")!;
     drawVideoFrame(g, pw, ph, Math.min(previewT, scene.duration), scene, state, images);
-  }, [previewRef, pw, ph, previewT, scene, state, images, step]);
+    // 編集枠は書き出しには出ない（プレビューだけの表示）。
+    if (charEditable && (videoTab === "character" || charHover || charDragging)) {
+      const r = characterRect(state, images.character, pw, ph);
+      if (r) {
+        const overflow = r.x < 0 || r.y < 0 || r.x + r.width > pw || r.y + r.height > ph;
+        g.save();
+        g.setLineDash([12, 8]);
+        g.lineWidth = 5;
+        g.strokeStyle = "rgba(8,8,12,0.85)";
+        g.strokeRect(r.x, r.y, r.width, r.height);
+        g.lineWidth = 2.5;
+        g.strokeStyle = overflow ? "#FF8A3D" : "#FFFFFF";
+        g.strokeRect(r.x, r.y, r.width, r.height);
+        g.setLineDash([]);
+        // 右下の拡縮ハンドル
+        const hs = Math.max(30, Math.min(54, Math.min(pw, ph) * 0.055));
+        const hx = Math.min(pw - hs / 2, Math.max(hs / 2, r.x + r.width));
+        const hy = Math.min(ph - hs / 2, Math.max(hs / 2, r.y + r.height));
+        g.fillStyle = "#FFFFFF";
+        g.strokeStyle = "rgba(8,8,12,0.9)";
+        g.lineWidth = 3;
+        g.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
+        g.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
+        g.beginPath();
+        g.moveTo(hx - hs * 0.22, hy + hs * 0.22);
+        g.lineTo(hx + hs * 0.22, hy - hs * 0.22);
+        g.stroke();
+        if (overflow) {
+          const label = "画面からはみ出しています";
+          const fs = Math.round(Math.min(pw, ph) * 0.034);
+          g.font = `800 ${fs}px sans-serif`;
+          const tw = g.measureText(label).width;
+          g.fillStyle = "rgba(8,8,12,0.82)";
+          g.fillRect(10, 10, tw + fs * 1.1, fs * 1.8);
+          g.fillStyle = "#FFB37A";
+          g.textAlign = "left";
+          g.fillText(label, 10 + fs * 0.55, 10 + fs * 1.28);
+        }
+        g.restore();
+      }
+    }
+  }, [previewRef, pw, ph, previewT, scene, state, images, step,
+      charEditable, videoTab, charHover, charDragging]);
 
   // スタイル見比べ用ミニプレビュー（カード自体を押して選ぶ）
   const miniRefs = useRef(new Map<VideoStyleId, HTMLCanvasElement>());
@@ -244,7 +307,6 @@ export function UtaitePanel(props: UtaitePanelProps) {
       setLyricsBusy(null);
     }
   };
-  const [videoTab, setVideoTab] = useState<"style" | "bg" | "character">("style");
   const [dismissedAlert, setDismissedAlert] = useState("");
   const alert = !props.busy && props.status && props.status !== dismissedAlert &&
     /マイク|できません|失敗|読み込め|ありません|上限|許可/.test(props.status)
@@ -259,14 +321,206 @@ export function UtaitePanel(props: UtaitePanelProps) {
     try {
       const dataUrl = await fileToDataUrl(file, kind === "bg" ? 1280 : 1024, kind !== "bg");
       if (kind === "bg") props.onState({ bgImageDataUrl: dataUrl });
-      else if (kind === "character") patchCharacter({ imageDataUrl: dataUrl });
-      else if (kind === "mouthHalf") patchCharacter({ mouthHalfDataUrl: dataUrl });
-      else patchCharacter({ mouthOpenDataUrl: dataUrl });
+      else if (kind === "character") {
+        patchCharacter({ imageDataUrl: dataUrl, originalImageDataUrl: null });
+        setCutOpen(false);
+      } else if (kind === "mouthHalf") {
+        patchCharacter({ mouthHalfDataUrl: dataUrl, originalMouthHalfDataUrl: null });
+      } else {
+        patchCharacter({ mouthOpenDataUrl: dataUrl, originalMouthOpenDataUrl: null });
+      }
       props.notify("画像を設定しました");
     } catch {
       props.notify("画像を読み込めませんでした。別の画像を選んでください");
     }
   };
+
+  /* ---- 背景透過（単色背景の除去。端末内処理のみ） ---- */
+  const [cutOpen, setCutOpen] = useState(false);
+  const [cutTolerance, setCutTolerance] = useState(24);
+  const [cutFeather, setCutFeather] = useState(28);
+  const [cutPreview, setCutPreview] = useState<string | null>(null);
+  const [cutInfo, setCutInfo] = useState("");
+  const [cutBusy, setCutBusy] = useState(false);
+  const [charOpaque, setCharOpaque] = useState<boolean | null>(null);
+  const cutTokenRef = useRef(0);
+
+  // 立ち絵の縁が透明かどうかを調べて、透過が必要なら案内を出す。
+  useEffect(() => {
+    let alive = true;
+    if (!ch.imageDataUrl) { setCharOpaque(null); return; }
+    void dataUrlToImageData(ch.imageDataUrl)
+      .then(({ imageData, width, height }) => {
+        if (alive) setCharOpaque(borderTransparentRatio(imageData.data, width, height) < 0.5);
+      })
+      .catch(() => { if (alive) setCharOpaque(null); });
+    return () => { alive = false; };
+  }, [ch.imageDataUrl]);
+
+  // 強さ・ぼかしを変えるたびに処理後プレビューを作り直す。
+  useEffect(() => {
+    const source = ch.originalImageDataUrl ?? ch.imageDataUrl;
+    if (!cutOpen || !source) return;
+    const token = ++cutTokenRef.current;
+    const timer = setTimeout(() => {
+      void removeBackgroundFromDataUrl(source, {
+        tolerance: cutTolerance, feather: cutFeather,
+      }).then(({ dataUrl, result }) => {
+        if (cutTokenRef.current !== token) return;
+        setCutPreview(dataUrl);
+        setCutInfo(result.alreadyTransparent
+          ? "既に背景が透過されています"
+          : `背景色 rgb(${result.bgColor.r}, ${result.bgColor.g}, ${result.bgColor.b}) を`
+            + `${Math.round(result.removedRatio * 100)}% 透明化します`);
+      }).catch(() => {
+        if (cutTokenRef.current === token) setCutInfo("処理できませんでした");
+      });
+    }, 90);
+    return () => clearTimeout(timer);
+  }, [cutOpen, ch.imageDataUrl, ch.originalImageDataUrl, cutTolerance, cutFeather]);
+
+  const applyCutout = async () => {
+    const source = ch.originalImageDataUrl ?? ch.imageDataUrl;
+    if (!source || cutBusy) return;
+    setCutBusy(true);
+    try {
+      const opts = { tolerance: cutTolerance, feather: cutFeather };
+      const main = await removeBackgroundFromDataUrl(source, opts);
+      if (main.result.alreadyTransparent) {
+        props.notify("既に背景が透過されています");
+        setCutOpen(false);
+        return;
+      }
+      // 口の差分も同じ設定で透過し、元画像を全部残して戻せるようにする。
+      const halfSource = ch.originalMouthHalfDataUrl ?? ch.mouthHalfDataUrl;
+      const openSource = ch.originalMouthOpenDataUrl ?? ch.mouthOpenDataUrl;
+      const half = halfSource
+        ? await removeBackgroundFromDataUrl(halfSource, opts) : null;
+      const open = openSource
+        ? await removeBackgroundFromDataUrl(openSource, opts) : null;
+      patchCharacter({
+        imageDataUrl: main.dataUrl,
+        originalImageDataUrl: source,
+        ...(half ? {
+          mouthHalfDataUrl: half.dataUrl,
+          originalMouthHalfDataUrl: halfSource,
+        } : {}),
+        ...(open ? {
+          mouthOpenDataUrl: open.dataUrl,
+          originalMouthOpenDataUrl: openSource,
+        } : {}),
+      });
+      setCutOpen(false);
+      props.notify("背景を透過しました。「透過前に戻す」で元に戻せます");
+    } catch {
+      props.notify("背景透過に失敗しました");
+    } finally {
+      setCutBusy(false);
+    }
+  };
+  const revertCutout = () => {
+    patchCharacter({
+      ...(ch.originalImageDataUrl ? { imageDataUrl: ch.originalImageDataUrl } : {}),
+      ...(ch.originalMouthHalfDataUrl
+        ? { mouthHalfDataUrl: ch.originalMouthHalfDataUrl } : {}),
+      ...(ch.originalMouthOpenDataUrl
+        ? { mouthOpenDataUrl: ch.originalMouthOpenDataUrl } : {}),
+      originalImageDataUrl: null,
+      originalMouthHalfDataUrl: null,
+      originalMouthOpenDataUrl: null,
+    });
+    setCutOpen(false);
+    props.notify("透過前の画像に戻しました");
+  };
+
+  /* ---- プレビュー上の立ち絵ドラッグ・拡縮 ---- */
+  const canvasPoint = (e: { clientX: number; clientY: number }) => {
+    const canvas = previewRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: (e.clientX - rect.left) / rect.width * pw,
+      y: (e.clientY - rect.top) / rect.height * ph,
+    };
+  };
+  const handleSize = Math.max(30, Math.min(54, Math.min(pw, ph) * 0.055));
+  const hitKind = (p: { x: number; y: number }): "move" | "resize" | null => {
+    const r = characterRect(state, images.character, pw, ph);
+    if (!r) return null;
+    const hx = Math.min(pw - handleSize / 2, Math.max(handleSize / 2, r.x + r.width));
+    const hy = Math.min(ph - handleSize / 2, Math.max(handleSize / 2, r.y + r.height));
+    if (Math.abs(p.x - hx) <= handleSize * 0.75 && Math.abs(p.y - hy) <= handleSize * 0.75) {
+      return "resize";
+    }
+    if (p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height) {
+      return "move";
+    }
+    return null;
+  };
+  const onPreviewPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!charEditable) return;
+    const p = canvasPoint(e);
+    const r = characterRect(state, images.character, pw, ph);
+    if (!p || !r) return;
+    const kind = hitKind(p);
+    if (!kind) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      mode: kind, startX: p.x, startY: p.y,
+      origOffsetX: ch.offsetX, origOffsetY: ch.offsetY, origScale: ch.scale,
+      rect: r,
+    };
+    setCharDragging(true);
+    e.currentTarget.style.cursor = kind === "resize" ? "nwse-resize" : "grabbing";
+  };
+  const onPreviewPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!charEditable) return;
+    const p = canvasPoint(e);
+    if (!p) return;
+    const drag = dragRef.current;
+    if (!drag) {
+      const kind = hitKind(p);
+      setCharHover(kind !== null);
+      e.currentTarget.style.cursor =
+        kind === "resize" ? "nwse-resize" : kind === "move" ? "grab" : "";
+      return;
+    }
+    if (drag.mode === "move") {
+      patchCharacter({
+        offsetX: clampCharacterOffset(drag.origOffsetX + (p.x - drag.startX) / pw),
+        offsetY: clampCharacterOffset(drag.origOffsetY + (p.y - drag.startY) / ph),
+      });
+    } else {
+      // 左上を支点に、対角方向へのドラッグ量で拡縮する。
+      const { rect } = drag;
+      const diag = Math.hypot(rect.width, rect.height) || 1;
+      const along = ((p.x - rect.x) * rect.width + (p.y - rect.y) * rect.height) / diag;
+      patchCharacter({ scale: clampCharacterScale(drag.origScale * along / diag) });
+    }
+  };
+  const endPreviewDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    dragRef.current = null;
+    setCharDragging(false);
+    e.currentTarget.style.cursor = "";
+  };
+  // ホイール拡縮（ページスクロールを止めるため非パッシブで登録）。
+  useEffect(() => {
+    const canvas = previewRef.current;
+    if (!canvas || !charEditable) return;
+    const onWheel = (e: WheelEvent) => {
+      const p = canvasPoint(e);
+      if (!p || !hitKind(p)) return;
+      e.preventDefault();
+      patchCharacter({
+        scale: clampCharacterScale(ch.scale * Math.exp(-e.deltaY * 0.0012)),
+      });
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [charEditable, state, images, pw, ph]);
   const pickAccompaniment = () =>
     void pickFile(AUDIO_ACCEPT).then((f) => f && props.onImportAccompaniment(f));
 
@@ -442,7 +696,7 @@ export function UtaitePanel(props: UtaitePanelProps) {
         </div>
       )}
       {lyricsError && <p className="yt-error" role="alert">{lyricsError}</p>}
-      {lyricsOpen || state.youtube ? (
+      {lyricsOpen || state.youtube || lyricLines > 0 ? (
         <label className="field-col">
           <span>
             歌詞（字幕になります・任意）
@@ -649,10 +903,14 @@ export function UtaitePanel(props: UtaitePanelProps) {
                 <>
                   {ch.imageDataUrl ? (
                     <div className="ok-row">
-                      <span className="ok-text">✓ 立ち絵あり</span>
+                      <span className="ok-text">
+                        ✓ 立ち絵あり{ch.originalImageDataUrl ? "（背景透過済み）" : ""}
+                      </span>
                       <Key small onClick={() => void pickImage("character")}>替える</Key>
                       <Key small onClick={() => patchCharacter({
                         imageDataUrl: null, mouthHalfDataUrl: null, mouthOpenDataUrl: null,
+                        originalImageDataUrl: null, originalMouthHalfDataUrl: null,
+                        originalMouthOpenDataUrl: null,
                       })}>外す</Key>
                     </div>
                   ) : (
@@ -660,23 +918,111 @@ export function UtaitePanel(props: UtaitePanelProps) {
                       <button className="big-primary" onClick={() => void pickImage("character")}>
                         立ち絵を選ぶ（透過PNG推奨）
                       </button>
-                      <p className="hint">立ち絵なしでも動画は作れます。</p>
+                      <p className="hint">
+                        白背景などの画像でも、あとからアプリ内で背景を透過できます。
+                        立ち絵なしでも動画は作れます。
+                      </p>
                     </>
                   )}
                   {ch.imageDataUrl && (
                     <>
+                      {ch.originalImageDataUrl ? (
+                        <div className="btn-row">
+                          <Key onClick={revertCutout}>透過前に戻す</Key>
+                          <Key onClick={() => setCutOpen(!cutOpen)}>
+                            {cutOpen ? "透過の調整を閉じる" : "透過をやり直す"}
+                          </Key>
+                        </div>
+                      ) : charOpaque ? (
+                        <>
+                          <p className="hint">
+                            この画像は背景が透過されていません。
+                            単色の背景ならアプリ内で透過できます。
+                          </p>
+                          <button className="big-primary" onClick={() => setCutOpen(!cutOpen)}>
+                            {cutOpen ? "背景透過を閉じる" : "背景を透過する"}
+                          </button>
+                        </>
+                      ) : (
+                        <button className="ghost-row" onClick={() => setCutOpen(!cutOpen)}>
+                          {cutOpen ? "背景透過を閉じる" : "背景を透過する…"}
+                        </button>
+                      )}
+                      {cutOpen && (
+                        <div className="cutout-panel">
+                          <div className="cutout-compare">
+                            <figure>
+                              <div className="checker">
+                                <img src={ch.originalImageDataUrl ?? ch.imageDataUrl}
+                                  alt="透過前の立ち絵" />
+                              </div>
+                              <figcaption>処理前</figcaption>
+                            </figure>
+                            <figure>
+                              <div className="checker">
+                                {cutPreview
+                                  ? <img src={cutPreview} alt="透過後の立ち絵" />
+                                  : <span className="hint">処理中…</span>}
+                              </div>
+                              <figcaption>処理後</figcaption>
+                            </figure>
+                          </div>
+                          <Slider label="透過の強さ" value={cutTolerance} min={4} max={120} step={1}
+                            format={(v) => `${Math.round(v)}`}
+                            onChange={(v) => setCutTolerance(v)} />
+                          <Slider label="境界のぼかし" value={cutFeather} min={0} max={60} step={1}
+                            format={(v) => `${Math.round(v)}`}
+                            onChange={(v) => setCutFeather(v)} />
+                          {cutInfo && <p className="hint">{cutInfo}</p>}
+                          <p className="hint">
+                            四隅の色を背景として縁から抜くので、服や目の白は残ります。
+                            写真背景や背景と同色の髪・服はうまく抜けません。
+                            {(ch.mouthHalfDataUrl || ch.mouthOpenDataUrl)
+                              ? "口の差分も同じ設定で透過します。" : ""}
+                          </p>
+                          <div className="btn-row">
+                            <Key variant="primary" disabled={cutBusy || !cutPreview}
+                              onClick={() => void applyCutout()}>
+                              {cutBusy ? "処理中…" : "この透過で確定"}
+                            </Key>
+                            <Key disabled={cutBusy} onClick={() => setCutOpen(false)}>
+                              やめる
+                            </Key>
+                          </div>
+                        </div>
+                      )}
                       <span className="field-label">位置</span>
                       <div className="segmented" role="radiogroup" aria-label="立ち絵の位置">
                         {([["left", "左"], ["center", "中央"], ["right", "右"], ["bottom", "下寄せ"]] as [CharacterPosition, string][])
                           .map(([p, label]) => (
                             <button key={p} role="radio" aria-checked={ch.position === p}
                               className={ch.position === p ? "sel" : ""}
-                              onClick={() => patchCharacter({ position: p })}>{label}</button>
+                              onClick={() => patchCharacter({ position: p, offsetX: 0, offsetY: 0 })}>{label}</button>
                           ))}
                       </div>
-                      <Slider label="大きさ" value={ch.scale} min={0.3} max={1.1} step={0.01}
+                      <Slider label="大きさ" value={ch.scale}
+                        min={CHARACTER_SCALE_MIN} max={CHARACTER_SCALE_MAX} step={0.01}
                         format={(v) => `${Math.round(v * 100)}%`}
                         onChange={(v) => patchCharacter({ scale: v })} />
+                      {state.videoStyle === "character" ? (
+                        <p className="hint">
+                          プレビューの立ち絵をドラッグで移動、右下の四角をドラッグか
+                          ホイールで拡大縮小できます。枠が橙色のときは画面からはみ出しています。
+                        </p>
+                      ) : (
+                        <div className="btn-row">
+                          <Key onClick={() => props.onState({ videoStyle: "character" })}>
+                            立ち絵スタイルで位置・大きさを調整する
+                          </Key>
+                        </div>
+                      )}
+                      {(ch.offsetX !== 0 || ch.offsetY !== 0 || ch.scale !== 0.78) && (
+                        <div className="btn-row">
+                          <Key small onClick={() => patchCharacter({
+                            offsetX: 0, offsetY: 0, scale: 0.78,
+                          })}>位置と大きさを戻す</Key>
+                        </div>
+                      )}
                       <div className="toggle-grid">
                         <Toggle label="影" on={ch.shadow} onChange={(on) => patchCharacter({ shadow: on })} />
                         <Toggle label="縁取り" on={ch.outline} onChange={(on) => patchCharacter({ outline: on })} />
@@ -774,7 +1120,16 @@ export function UtaitePanel(props: UtaitePanelProps) {
             <div className="utaite-preview-wrap">
               <div className="preview-stage">
                 {step === "video" ? (
-                  <canvas ref={previewRef} width={pw} height={ph} className="utaite-preview" />
+                  <canvas ref={previewRef} width={pw} height={ph} className="utaite-preview"
+                    style={charEditable ? { touchAction: "none" } : undefined}
+                    aria-label={charEditable
+                      ? "動画プレビュー（立ち絵をドラッグで移動、右下の四角やホイールで拡大縮小）"
+                      : "動画プレビュー"}
+                    onPointerDown={onPreviewPointerDown}
+                    onPointerMove={onPreviewPointerMove}
+                    onPointerUp={endPreviewDrag}
+                    onPointerCancel={endPreviewDrag}
+                    onPointerLeave={() => { if (!dragRef.current) setCharHover(false); }} />
                 ) : props.thumbnailUrl ? (
                   <img src={props.thumbnailUrl} alt="サムネイル" className="utaite-preview" />
                 ) : (

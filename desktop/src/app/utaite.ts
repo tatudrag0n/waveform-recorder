@@ -37,7 +37,8 @@ export const UTAITE_SCREENS: { step: UtaiteStep; label: string }[] = [
 ];
 
 export type VideoStyleId =
-  | "character" | "waveform" | "tracks" | "karaoke" | "lyrics" | "jacket";
+  | "character" | "waveform" | "tracks" | "karaoke" | "lyrics" | "jacket"
+  | "full-lyrics" | "text-pv";
 export const VIDEO_STYLES: { id: VideoStyleId; label: string; note: string }[] = [
   { id: "character", label: "立ち絵＋字幕", note: "立ち絵と歌詞字幕" },
   { id: "waveform", label: "波形＋字幕", note: "波形と歌詞字幕" },
@@ -45,6 +46,8 @@ export const VIDEO_STYLES: { id: VideoStyleId; label: string; note: string }[] =
   { id: "karaoke", label: "カラオケ字幕", note: "歌う部分の色が変わる" },
   { id: "lyrics", label: "シンプル歌詞", note: "背景と歌詞だけ" },
   { id: "jacket", label: "ジャケット風", note: "正方形アート＋波形バー" },
+  { id: "full-lyrics", label: "全歌詞", note: "全行表示・現在行を追う" },
+  { id: "text-pv", label: "文字PV", note: "フレーズが大きく出現する" },
 ];
 export type VideoAspect = "9:16" | "1:1" | "16:9";
 export const ASPECT_DIMS: Record<VideoAspect, [number, number]> = {
@@ -80,10 +83,20 @@ export interface CharacterState {
   /** 口パク差分（任意）。登録があれば音量で切り替える。 */
   mouthHalfDataUrl: string | null;
   mouthOpenDataUrl: string | null;
+  /**
+   * 背景透過の適用前画像。透過を確定したときだけ入り、
+   * 「透過前に戻す」で復元して null に戻る。
+   */
+  originalImageDataUrl: string | null;
+  originalMouthHalfDataUrl: string | null;
+  originalMouthOpenDataUrl: string | null;
   mask: CharacterMask;
   position: CharacterPosition;
-  /** 画面短辺に対する大きさ 0.3..1.1 */
+  /** 画面短辺に対する大きさ 0.15..1.8（プレビューでドラッグ/ホイール変更可） */
   scale: number;
+  /** 位置プリセットからのずれ（画面幅比 / 画面高さ比）。ドラッグで変わる。 */
+  offsetX: number;
+  offsetY: number;
   shadow: boolean;
   outline: boolean;
   /** 音量連動リップシンク（差分切替 or 微振動・拡縮） */
@@ -131,10 +144,22 @@ export interface UtaiteState {
   youtube: YoutubeSelection | null;
 }
 
+/** 立ち絵スケールの許容範囲（はみ出し配置も許す）。 */
+export const CHARACTER_SCALE_MIN = 0.15;
+export const CHARACTER_SCALE_MAX = 1.8;
+export const clampCharacterScale = (v: number) =>
+  Math.max(CHARACTER_SCALE_MIN, Math.min(CHARACTER_SCALE_MAX, v));
+/** 位置オフセットの許容範囲（画面比）。完全に見切れる手前まで。 */
+export const clampCharacterOffset = (v: number) =>
+  Math.max(-0.75, Math.min(0.75, Number.isFinite(v) ? v : 0));
+
 export function defaultCharacter(): CharacterState {
   return {
     imageDataUrl: null, mouthHalfDataUrl: null, mouthOpenDataUrl: null,
+    originalImageDataUrl: null, originalMouthHalfDataUrl: null,
+    originalMouthOpenDataUrl: null,
     mask: "none", position: "center", scale: 0.78,
+    offsetX: 0, offsetY: 0,
     shadow: true, outline: false, lipSync: true, sway: true,
   };
 }
@@ -150,6 +175,30 @@ export function defaultUtaite(title = ""): UtaiteState {
     lyricTimings: null, lyricsSource: null, bgImageDataUrl: null,
     character: defaultCharacter(),
     youtube: null,
+  };
+}
+
+function normalizeCharacter(
+  c: Partial<CharacterState> | undefined | null,
+): CharacterState {
+  const d = defaultCharacter();
+  if (!c) return d;
+  const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return {
+    ...d, ...c,
+    imageDataUrl: str(c.imageDataUrl),
+    mouthHalfDataUrl: str(c.mouthHalfDataUrl),
+    mouthOpenDataUrl: str(c.mouthOpenDataUrl),
+    originalImageDataUrl: str(c.originalImageDataUrl),
+    originalMouthHalfDataUrl: str(c.originalMouthHalfDataUrl),
+    originalMouthOpenDataUrl: str(c.originalMouthOpenDataUrl),
+    mask: c.mask === "circle" || c.mask === "rect" ? c.mask : "none",
+    position: c.position === "left" || c.position === "right" || c.position === "bottom"
+      ? c.position : "center",
+    scale: clampCharacterScale(
+      typeof c.scale === "number" && Number.isFinite(c.scale) ? c.scale : d.scale),
+    offsetX: clampCharacterOffset(c.offsetX ?? 0),
+    offsetY: clampCharacterOffset(c.offsetY ?? 0),
   };
 }
 
@@ -177,7 +226,9 @@ export function normalizeUtaite(
     lyricsSource: u.lyricsSource === "lrclib" || u.lyricsSource === "transcribe"
       ? u.lyricsSource : null,
     pitchCorrection: Math.max(0, Math.min(1, u.pitchCorrection ?? d.pitchCorrection)),
-    character: { ...defaultCharacter(), ...(u.character ?? {}) },
+    videoStyle: VIDEO_STYLES.some((s) => s.id === u.videoStyle)
+      ? (u.videoStyle as VideoStyleId) : d.videoStyle,
+    character: normalizeCharacter(u.character),
     youtube: normalizeYoutubeSelection(u.youtube),
   };
 }

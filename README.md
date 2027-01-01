@@ -59,8 +59,8 @@ AndroidスマホとWindowsパソコンの両方で使えます。登録は要り
 
 ### Android（Android 8.0以降）
 
-[Android v2.15.0](https://github.com/tatudrag0n/waveform-recorder/releases/tag/v2.15.0)
-から `utaite-wr25-v2.15.0.apk`（約5.8MB）をダウンロードして開いてください。
+[Android v2.15.1](https://github.com/tatudrag0n/waveform-recorder/releases/tag/v2.15.1)
+から `utaite-wr25-v2.15.1.apk`（約5.8MB）をダウンロードして開いてください。
 歌声の文字起こしモデルは含まれておらず、使うときだけアプリ内から
 任意でダウンロードします。
 
@@ -70,11 +70,11 @@ Google Playではなくこのページから直接配っているため、イン
 
 ### Windows（Windows 10 / 11）
 
-[desktop v0.4.0](https://github.com/tatudrag0n/waveform-recorder/releases/tag/desktop-v0.4.0)
+[desktop v0.4.1](https://github.com/tatudrag0n/waveform-recorder/releases/tag/desktop-v0.4.1)
 から、どちらか1つをダウンロードしてください。
 
-- `utaite-wr25_0.4.0_x64-setup.exe`: インストーラ版
-- `utaite-wr25_0.4.0_x64-portable.exe`: インストール不要の単体版
+- `utaite-wr25_0.4.1_x64-setup.exe`: インストーラ版
+- `utaite-wr25_0.4.1_x64-portable.exe`: インストール不要の単体版
 
 初回起動時にWindows SmartScreenの警告が出ることがあります。
 「詳細情報」→「実行」で起動できます。Microsoft Edge WebView2が
