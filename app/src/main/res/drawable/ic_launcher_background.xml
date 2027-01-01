@@ -4,6 +4,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF"
+    <!-- Amber matching the effect-pedal enclosure in the foreground artwork,
+         so the inset pedal blends into the masked icon ground. -->
+    <path android:fillColor="#D88C2D"
         android:pathData="M0,0 h108 v108 h-108 z" />
 </vector>

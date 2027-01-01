@@ -216,9 +216,12 @@ Releaseが既にある場合は同名ファイルを上書き添付します
 
 ## アイコン
 
-白地に紫の波形バーでAndroid版ランチャーアイコンに準拠しています
-文字は入れていません
-生成スクリプトは `src-tauri/icons/generate_icons.py` です
+琥珀色のエフェクター筐体に、ヘッドホンの横顔シルエットと
+コンデンサーマイクを置いたアイコンです。Android版と共通で、文字は入れていません
+原画はリポジトリ直下の `assets/app-icon-source.png` で、
+生成スクリプトは `src-tauri/icons/generate_icons.py` です。
+desktop用アイコン、favicon、Androidの適応アイコン前景と
+モノクロームレイヤーをまとめて再生成します
 
 ```bash
 python3 src-tauri/icons/generate_icons.py

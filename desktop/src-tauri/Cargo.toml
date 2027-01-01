@@ -1,6 +1,6 @@
 [package]
 name = "utaite-wr25"
-version = "0.2.2"
+version = "0.2.3"
 description = "utAIte WR-25 desktop (Windows) - singing recorder/editor/mixer"
 authors = ["MCT"]
 edition = "2021"
